@@ -1,0 +1,418 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-FileCopyrightText: 2026 Alter Ego Engineering
+"""Aedis workbench: commands, the consent dialog and the loads dialog.
+
+Nothing is sent to the Aedis server before the user has signed in, agreed to what is sent,
+and started a check. The network work runs in a background thread so FreeCAD stays
+responsive; the FreeCAD objects are changed only in the GUI thread.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from pathlib import Path
+from typing import Any
+
+import FreeCAD as App
+import FreeCADGui as Gui
+from freecad.aedis import ICON, PREFS
+from freecad.aedis.client import DEFAULT_URL, AedisCloud, CloudError
+from freecad.aedis.members import read_members
+from freecad.aedis.results import annotate, clear_results
+from freecad.aedis.workflow import LOAD_DEFAULTS, run
+from PySide import QtCore, QtGui, QtWidgets
+
+CONSENT_VERSION = 1
+TERMS_URL = "https://mcp.aego.ai/terms"
+PRIVACY_URL = "https://mcp.aego.ai/privacy"
+DRAFT_NOTE = (
+    "Every result is a DRAFT. The responsible engineer reviews it and signs it; "
+    "Aedis never signs for you."
+)
+CONSENT_TEXT = f"""<p><b>What the Aedis add-on sends to the Aedis server</b>
+(<a href="{DEFAULT_URL}">{DEFAULT_URL}</a>), only when you run a check:</p>
+<ul>
+<li>for each beam and column: its two end points, its width and depth, the concrete class
+found in its material name (e.g. C30/37), its internal FreeCAD name and its IFC GlobalId;</li>
+<li>the supports, loads and country you type in the Aedis dialog.</li>
+</ul>
+<p>Not sent: object labels, the document name, other objects, your files.</p>
+<p>The server builds the analysis model, runs the checks and keeps the files in your
+private Aedis workspace, in the EU (Google Cloud, Belgium). They are deleted 90 days after
+they were last changed. They are never used to train AI models. Signing in uses your
+e-mail address.</p>
+<p>See the <a href="{PRIVACY_URL}">privacy notice</a> and the
+<a href="{TERMS_URL}">terms of use</a>. You can withdraw your agreement at any time with
+"Aedis &gt; Privacy".</p>
+<p>{DRAFT_NOTE}</p>"""
+
+
+def _prefs() -> Any:
+    return App.ParamGet(PREFS)
+
+
+def _main_window() -> Any:
+    return Gui.getMainWindow()
+
+
+def _cloud() -> AedisCloud:
+    return AedisCloud(DEFAULT_URL)
+
+
+def _consented() -> bool:
+    return _prefs().GetInt("ConsentVersion", 0) >= CONSENT_VERSION
+
+
+def ask_consent() -> bool:
+    """Show what is sent; remember the answer. True when the user agrees."""
+    box = QtWidgets.QMessageBox(_main_window())
+    box.setWindowTitle("Aedis: data sent to the server")
+    box.setTextFormat(QtCore.Qt.RichText)
+    box.setText(CONSENT_TEXT)
+    agree = box.addButton("I agree", QtWidgets.QMessageBox.AcceptRole)
+    box.addButton("Cancel", QtWidgets.QMessageBox.RejectRole)
+    box.exec()
+    ok = box.clickedButton() is agree
+    _prefs().SetInt("ConsentVersion", CONSENT_VERSION if ok else 0)
+    return ok
+
+
+class LoadsDialog(QtWidgets.QDialog):
+    """Supports, floor loads and the country, remembered between runs."""
+
+    CATEGORIES = [
+        ("A", "A: homes"),
+        ("B", "B: offices"),
+        ("C", "C: gathering areas"),
+        ("D", "D: shops"),
+        ("E", "E: storage"),
+        ("F", "F: light vehicles"),
+        ("G", "G: medium vehicles"),
+        ("H", "H: roofs"),
+    ]
+
+    def __init__(self, parent: Any = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Aedis: supports and loads")
+        p = _prefs()
+        form = QtWidgets.QFormLayout(self)
+        intro = QtWidgets.QLabel(
+            "The model has the beams and columns. Give what it does not have. Floor loads "
+            "go to the beams that carry the slab (one-way slabs, spanning the shorter way). "
+            "Wind and earthquake are not included yet."
+        )
+        intro.setWordWrap(True)
+        form.addRow(intro)
+        self.country = QtWidgets.QLineEdit(p.GetString("Country", ""))
+        self.country.setMaxLength(2)
+        self.country.setPlaceholderText("e.g. IT, FR, DE")
+        form.addRow("Country (ISO code; it picks the design code)", self.country)
+        self.supports = QtWidgets.QComboBox()
+        self.supports.addItems(["fixed", "pinned"])
+        self.supports.setCurrentText(p.GetString("Supports", "fixed"))
+        form.addRow("Supports at the lowest level", self.supports)
+        self.values: dict[str, Any] = {}
+        for key, text, hi in [
+            ("slab_g1_kN_m2", "Slab self-weight [kN/m²]", 50.0),
+            ("g2_kN_m2", "Finishes and partitions [kN/m²]", 50.0),
+            ("q_kN_m2", "Imposed load on the floors [kN/m²]", 50.0),
+            ("roof_g2_kN_m2", "Roof finishes [kN/m²]", 50.0),
+            ("roof_q_kN_m2", "Imposed load on the roof [kN/m²]", 50.0),
+            ("snow_kN_m2", "Snow on the roof [kN/m²]", 50.0),
+            ("altitude_m", "Site altitude [m above sea level]", 5000.0),
+        ]:
+            box = QtWidgets.QDoubleSpinBox()
+            box.setRange(0.0, hi)
+            box.setDecimals(2)
+            box.setValue(p.GetFloat(key, 0.0))
+            self.values[key] = box
+            form.addRow(text, box)
+        self.category = QtWidgets.QComboBox()
+        for code, text in self.CATEGORIES:
+            self.category.addItem(text, code)
+        self.category.setCurrentIndex(
+            max(0, [c for c, _ in self.CATEGORIES].index(p.GetString("UseCategory", "A")))
+        )
+        form.addRow("Use of the floors", self.category)
+        self.span = QtWidgets.QComboBox()
+        self.span.addItem("the shorter way (automatic)", "auto")
+        self.span.addItem("along X", "x")
+        self.span.addItem("along Y", "y")
+        self.span.setCurrentIndex(max(0, ["auto", "x", "y"].index(p.GetString("SlabSpan", "auto"))))
+        form.addRow("Slabs span", self.span)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def _accept(self) -> None:
+        if len(self.country.text().strip()) != 2:
+            QtWidgets.QMessageBox.warning(
+                self, "Aedis", "Give the country as two letters, e.g. IT for Italy."
+            )
+            return
+        self.accept()
+
+    def loads(self) -> dict[str, Any]:
+        out = dict(LOAD_DEFAULTS)
+        out["country"] = self.country.text().strip().upper()
+        out["supports"] = self.supports.currentText()
+        out["use_category"] = self.category.currentData()
+        out["slab_span"] = self.span.currentData()
+        for key, box in self.values.items():
+            out[key] = float(box.value())
+        p = _prefs()
+        p.SetString("Country", out["country"])
+        p.SetString("Supports", out["supports"])
+        p.SetString("UseCategory", out["use_category"])
+        p.SetString("SlabSpan", out["slab_span"])
+        for key in self.values:
+            p.SetFloat(key, out[key])
+        return out
+
+
+class _Command:
+    menu = ""
+    tip = ""
+
+    def GetResources(self) -> dict[str, str]:
+        return {"Pixmap": ICON, "MenuText": self.menu, "ToolTip": self.tip}
+
+    def IsActive(self) -> bool:
+        return App.ActiveDocument is not None
+
+
+class SignIn(_Command):
+    menu = "Sign in to Aedis"
+    tip = "Sign in with your e-mail address (opens your browser)."
+
+    def IsActive(self) -> bool:
+        return True
+
+    def Activated(self) -> None:
+        cloud = _cloud()
+        if cloud.signed_in:
+            QtWidgets.QMessageBox.information(_main_window(), "Aedis", "You are signed in.")
+            return
+        QtWidgets.QMessageBox.information(
+            _main_window(),
+            "Aedis",
+            "Your browser will open the Aedis sign-in page. Come "
+            "back to FreeCAD when it says you are signed in.",
+        )
+        _background(
+            cloud.sign_in,
+            lambda _r: QtWidgets.QMessageBox.information(
+                _main_window(), "Aedis", "Signed in to Aedis."
+            ),
+            "Waiting for the sign-in…",
+        )
+
+
+class SignOut(_Command):
+    menu = "Sign out"
+    tip = "Forget the Aedis sign-in on this computer."
+
+    def IsActive(self) -> bool:
+        return True
+
+    def Activated(self) -> None:
+        _cloud().sign_out()
+        QtWidgets.QMessageBox.information(_main_window(), "Aedis", "Signed out.")
+
+
+class Privacy(_Command):
+    menu = "Privacy"
+    tip = "What the add-on sends to the Aedis server; give or withdraw your agreement."
+
+    def IsActive(self) -> bool:
+        return True
+
+    def Activated(self) -> None:
+        ask_consent()
+
+
+class Verify(_Command):
+    menu = "Check the structure (DRAFT)"
+    tip = (
+        "Send the beams and columns to Aedis with the supports and loads you give, check "
+        "every member against the design code, and show the utilisation on the model."
+    )
+
+    def Activated(self) -> None:
+        doc = App.ActiveDocument
+        mw = _main_window()
+        cloud = _cloud()
+        if not cloud.signed_in:
+            QtWidgets.QMessageBox.information(
+                mw, "Aedis", "Please sign in first (Aedis > Sign in to Aedis)."
+            )
+            return
+        if not _consented() and not ask_consent():
+            return
+        members, skipped = read_members(doc)
+        if not members["members"]:
+            QtWidgets.QMessageBox.warning(
+                mw,
+                "Aedis",
+                "No beam or column to check. Aedis reads BIM Structure objects "
+                "with IFC type Beam, Column or Member and a rectangular section."
+                + ("\n\nSkipped:\n" + "\n".join(skipped[:20]) if skipped else ""),
+            )
+            return
+        dlg = LoadsDialog(mw)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        loads = dlg.loads()
+        _background(
+            lambda progress: run(cloud, members, loads, progress),
+            lambda out: _show_results(doc, out, skipped),
+            "Checking with Aedis…",
+            with_progress=True,
+        )
+
+
+class ShowReport(_Command):
+    menu = "Show the DRAFT report"
+    tip = "Open the last Aedis report of this document."
+
+    def IsActive(self) -> bool:
+        doc = App.ActiveDocument
+        return doc is not None and bool(doc.Meta.get("AedisReport"))
+
+    def Activated(self) -> None:
+        path = App.ActiveDocument.Meta.get("AedisReport", "")
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(_main_window(), "Aedis", f"Cannot read {path}: {exc}")
+            return
+        _report_window(text, path)
+
+
+class ClearResults(_Command):
+    menu = "Clear the results"
+    tip = "Remove the Aedis properties and colours from the objects."
+
+    def Activated(self) -> None:
+        doc = App.ActiveDocument
+        n = clear_results(doc)
+        doc.recompute()
+        QtWidgets.QMessageBox.information(_main_window(), "Aedis", f"Cleared {n} objects.")
+
+
+def _background(work: Any, done: Any, title: str, with_progress: bool = False) -> None:
+    """Run ``work`` in a thread; call ``done(result)`` in the GUI thread, or show the error."""
+    state: dict[str, Any] = {"message": title}
+    dlg = QtWidgets.QProgressDialog(title, None, 0, 0, _main_window())
+    dlg.setWindowTitle("Aedis")
+    dlg.setMinimumDuration(0)
+    dlg.setWindowModality(QtCore.Qt.WindowModal)
+    dlg.show()
+
+    def target() -> None:
+        try:
+            if with_progress:
+                state["result"] = work(lambda m: state.__setitem__("message", m))
+            else:
+                state["result"] = work()
+        except (CloudError, ValueError, OSError) as exc:
+            state["error"] = str(exc)
+        except Exception as exc:  # noqa: BLE001 (shown to the user)
+            state["error"] = f"{type(exc).__name__}: {exc}"
+        state["finished"] = True
+
+    timer = QtCore.QTimer(dlg)
+
+    def poll() -> None:
+        dlg.setLabelText(state["message"])
+        if not state.get("finished"):
+            return
+        timer.stop()
+        dlg.close()
+        if "error" in state:
+            QtWidgets.QMessageBox.critical(_main_window(), "Aedis", state["error"])
+        else:
+            done(state.get("result"))
+
+    timer.timeout.connect(poll)
+    timer.start(200)
+    threading.Thread(target=target, daemon=True).start()
+
+
+def _report_file(doc: Any) -> Path:
+    if doc.FileName:
+        p = Path(doc.FileName)
+        return p.with_name(f"{p.stem}_aedis_report.md")
+    return Path(App.getUserAppDataDir()) / "Aedis" / f"{doc.Name}_aedis_report.md"
+
+
+def _show_results(doc: Any, out: dict[str, Any], skipped: list[str]) -> None:
+    res = out["verification"]
+    path = _report_file(doc)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(out["report"], encoding="utf-8")
+    ann = annotate(
+        doc,
+        res.get("elements") or {},
+        report_sha256=res.get("report_sha256", ""),
+        report_path=str(path),
+        disclaimer=out.get("disclaimer", ""),
+    )
+    meta = dict(doc.Meta)
+    meta["AedisReport"] = str(path)
+    doc.Meta = meta
+    doc.recompute()
+    msg = [
+        f"Overall: {res.get('overall', '?')} (DRAFT)",
+        f"Objects with results: {len(ann['annotated'])}",
+        f"Report: {path}",
+    ]
+    if out.get("cached"):
+        msg.append("Same model and loads as before: the saved result was used.")
+    if skipped:
+        msg.append(f"Skipped in FreeCAD ({len(skipped)}): " + "; ".join(skipped[:10]))
+    if ann["unmatched"]:
+        msg.append("Results without a FreeCAD object: " + ", ".join(ann["unmatched"][:20]))
+    notes = out["build"].get("report") or []
+    msg += ["", "How the model was built:", *notes[:30], "", DRAFT_NOTE]
+    QtWidgets.QMessageBox.information(_main_window(), "Aedis", "\n".join(msg))
+    _report_window(out["report"], str(path))
+
+
+def _report_window(text: str, path: str) -> None:
+    win = QtWidgets.QDialog(_main_window())
+    win.setWindowTitle(f"Aedis DRAFT report: {os.path.basename(path)}")
+    win.resize(900, 700)
+    lay = QtWidgets.QVBoxLayout(win)
+    view = QtWidgets.QTextBrowser()
+    view.setOpenExternalLinks(True)
+    view.setMarkdown(text)
+    lay.addWidget(view)
+    note = QtWidgets.QLabel(DRAFT_NOTE)
+    note.setWordWrap(True)
+    lay.addWidget(note)
+    win.show()
+
+
+COMMANDS = {
+    "Aedis_SignIn": SignIn(),
+    "Aedis_Verify": Verify(),
+    "Aedis_ShowReport": ShowReport(),
+    "Aedis_ClearResults": ClearResults(),
+    "Aedis_Privacy": Privacy(),
+    "Aedis_SignOut": SignOut(),
+}
+
+
+def register_commands() -> list[str]:
+    for name, cmd in COMMANDS.items():
+        Gui.addCommand(name, cmd)
+    return list(COMMANDS)
+
+
+__all__ = ["COMMANDS", "LoadsDialog", "ask_consent", "register_commands"]
+_ = QtGui  # FreeCAD's Qt wrapper exposes QtGui too; kept for older FreeCAD versions

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
+<package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
+  <name>Aedis</name>
+  <description>Structural checks of BIM frames on the Aedis server: the utilisation of every beam and column against the Eurocodes and national codes, shown on the model, with a DRAFT report for the engineer.</description>
+  <version>0.1.0</version>
+  <date>2026-12-07</date>
+  <maintainer email="contact@aego.ai">Alter Ego Engineering</maintainer>
+  <license file="LICENSE">LGPL-2.1-or-later</license>
+  <url type="repository" branch="main">https://github.com/Alter-Ego-Eng/aedis-freecad</url>
+  <url type="bugtracker">https://github.com/Alter-Ego-Eng/aedis-freecad/issues</url>
+  <url type="website">https://aedis.aego.ai</url>
+  <icon>freecad/aedis/resources/icons/aedis.svg</icon>
+  <freecadmin>1.0.0</freecadmin>
+  <content>
+    <workbench>
+      <name>Aedis</name>
+      <classname>AedisWorkbench</classname>
+      <subdirectory>./</subdirectory>
+      <icon>freecad/aedis/resources/icons/aedis.svg</icon>
+      <depend>BIM</depend>
+      <tag>BIM</tag>
+      <tag>structural</tag>
+      <tag>Eurocode</tag>
+    </workbench>
+  </content>
+</package>

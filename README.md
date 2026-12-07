@@ -13,13 +13,18 @@ The calculations run on the Aedis server (https://mcp.aego.ai). The add-on:
 
 1. reads the BIM `Structure` objects with IFC type Beam, Column or Member and a
    rectangular section;
-2. asks you for the country, the supports and the floor loads;
+2. asks you for the country, the supports, the floor loads and, if you want them, the
+   wind and the earthquake;
 3. sends the member geometry and these inputs to the server, which builds the analysis
    model, runs the analysis and checks every member;
 4. writes the results onto the objects (group "Aedis" in the property editor), colours
    them by utilisation and shows the report.
 
-Wind and earthquake loads are not included yet.
+Wind (EN 1991-1-4, with the German or French annex where the country asks for it) acts on
+the outer walls of the building's bounding box, as forces at each floor, from four
+directions. Earthquake (EN 1998-1) is a response-spectrum analysis of the whole frame.
+You give the site values (basic wind velocity, terrain, ground acceleration, ground type)
+from your national maps: the add-on does not guess them.
 
 ## What is sent, and when
 

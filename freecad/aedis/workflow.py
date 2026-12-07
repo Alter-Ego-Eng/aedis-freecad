@@ -4,9 +4,10 @@
 the GUI:
 
 1. upload the member list to the user's private Aedis workspace;
-2. ``project_from_members``: the server builds the analysis model (supports, loads,
-   load combinations of the country's design code);
-3. ``frame3d_verify``: 3D analysis and member checks for every combination;
+2. ``project_from_members``: the server builds the analysis model (supports, floor
+   loads, wind, load combinations of the country's design code);
+3. ``frame3d_verify``: 3D analysis and member checks for every combination, and the
+   earthquake when the user gave it (EN 1998-1 response spectrum);
 4. read the DRAFT report back.
 
 The files are named after a digest of what was sent, so running the same check again
@@ -33,6 +34,16 @@ LOAD_DEFAULTS: dict[str, Any] = {
     "snow_kN_m2": 0.0,
     "altitude_m": 0.0,
     "slab_span": "auto",
+    "wind_v_b0_m_s": None,
+    "wind_terrain": None,
+    #: EN 1998-1 inputs of frame3d_verify: {a_gR [g], ground, importance, q}, or None
+    "seismic": None,
+}
+#: terrain categories of the wind, per national annex (the country picks it)
+WIND_TERRAINS: dict[str, list[str]] = {
+    "DE": ["inland", "coast", "north_sea_islands", "I", "II", "III", "IV"],
+    "FR": ["0", "II", "IIIa", "IIIb", "IV"],
+    "": ["0", "I", "II", "III", "IV"],
 }
 
 
@@ -55,6 +66,7 @@ def run(
         raise ValueError(f"unknown load inputs: {sorted(unknown)}")
     args = {k: v for k, v in loads.items() if v is not None and v != ""}
     base = folder(members, args)
+    seismic = args.pop("seismic", None)
     progress("Preparing the beams and columns…")
     cloud.upload(json.dumps(members), f"{base}/members.json")
     progress("Building the analysis model…")
@@ -69,6 +81,7 @@ def run(
             "project_path": f"{base}/model.json",
             "report_path": f"{base}/report.md",
             "detail": "full",
+            **({"seismic": seismic} if seismic else {}),
         },
     )
     res = ver["result"]

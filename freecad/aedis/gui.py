@@ -20,7 +20,7 @@ from freecad.aedis import ICON, PREFS, local
 from freecad.aedis.client import DEFAULT_URL, AedisCloud, CloudError
 from freecad.aedis.members import read_members
 from freecad.aedis.results import annotate, clear_results
-from freecad.aedis.workflow import LOAD_DEFAULTS, run
+from freecad.aedis.workflow import LOAD_DEFAULTS, WIND_TERRAINS, run
 from PySide import QtCore, QtGui, QtWidgets
 
 CONSENT_VERSION = 1
@@ -119,7 +119,7 @@ class LoadsDialog(QtWidgets.QDialog):
         intro = QtWidgets.QLabel(
             "The model has the beams and columns. Give what it does not have. Floor loads "
             "go to the beams that carry the slab (one-way slabs, spanning the shorter way). "
-            "Wind and earthquake are not included yet."
+            "Wind and earthquake are added only if you fill them in below."
         )
         intro.setWordWrap(True)
         form.addRow(intro)
@@ -160,12 +160,63 @@ class LoadsDialog(QtWidgets.QDialog):
         self.span.addItem("along Y", "y")
         self.span.setCurrentIndex(max(0, ["auto", "x", "y"].index(p.GetString("SlabSpan", "auto"))))
         form.addRow("Slabs span", self.span)
+        # wind (EN 1991-1-4): basic wind velocity of the site and terrain category
+        self.wind = QtWidgets.QGroupBox("Wind (EN 1991-1-4)")
+        self.wind.setCheckable(True)
+        self.wind.setChecked(p.GetBool("Wind", False))
+        wf = QtWidgets.QFormLayout(self.wind)
+        self.v_b0 = QtWidgets.QDoubleSpinBox()
+        self.v_b0.setRange(10.0, 60.0)
+        self.v_b0.setDecimals(1)
+        self.v_b0.setValue(p.GetFloat("WindVb0", 25.0))
+        wf.addRow("Basic wind velocity v_b,0 [m/s] (national wind map)", self.v_b0)
+        self.terrain = QtWidgets.QComboBox()
+        wf.addRow("Terrain category", self.terrain)
+        self._terrain_saved = p.GetString("WindTerrain", "II")
+        self.country.textChanged.connect(self._terrains)
+        self._terrains()
+        form.addRow(self.wind)
+        # earthquake (EN 1998-1 response spectrum, run by the member check)
+        self.quake = QtWidgets.QGroupBox("Earthquake (EN 1998-1)")
+        self.quake.setCheckable(True)
+        self.quake.setChecked(p.GetBool("Quake", False))
+        qf = QtWidgets.QFormLayout(self.quake)
+        self.a_gR = QtWidgets.QDoubleSpinBox()
+        self.a_gR.setRange(0.01, 1.0)
+        self.a_gR.setDecimals(3)
+        self.a_gR.setSingleStep(0.01)
+        self.a_gR.setValue(p.GetFloat("QuakeAgR", 0.1))
+        qf.addRow("Reference ground acceleration a_gR [g] (national map)", self.a_gR)
+        self.ground = QtWidgets.QComboBox()
+        self.ground.addItems(["A", "B", "C", "D", "E"])
+        self.ground.setCurrentText(p.GetString("QuakeGround", "B"))
+        qf.addRow("Ground type (A rock … E)", self.ground)
+        self.importance = QtWidgets.QComboBox()
+        self.importance.addItems(["I", "II", "III", "IV"])
+        self.importance.setCurrentText(p.GetString("QuakeImportance", "II"))
+        qf.addRow("Importance class (II: ordinary buildings)", self.importance)
+        self.q = QtWidgets.QDoubleSpinBox()
+        self.q.setRange(1.0, 8.0)
+        self.q.setDecimals(2)
+        self.q.setValue(p.GetFloat("QuakeQ", 1.5))
+        qf.addRow("Behaviour factor q (1.5: no special detailing)", self.q)
+        form.addRow(self.quake)
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
         )
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
+
+    def _terrains(self) -> None:
+        """Terrain categories of the national annex the country picks."""
+        cc = self.country.text().strip().upper()
+        names = WIND_TERRAINS.get(cc, WIND_TERRAINS[""])
+        current = self.terrain.currentText() or self._terrain_saved
+        self.terrain.clear()
+        self.terrain.addItems(names)
+        if current in names:
+            self.terrain.setCurrentText(current)
 
     def _accept(self) -> None:
         if len(self.country.text().strip()) != 2:
@@ -183,7 +234,25 @@ class LoadsDialog(QtWidgets.QDialog):
         out["slab_span"] = self.span.currentData()
         for key, box in self.values.items():
             out[key] = float(box.value())
+        if self.wind.isChecked():
+            out["wind_v_b0_m_s"] = float(self.v_b0.value())
+            out["wind_terrain"] = self.terrain.currentText()
+        if self.quake.isChecked():
+            out["seismic"] = {
+                "a_gR": float(self.a_gR.value()),
+                "ground": self.ground.currentText(),
+                "importance": self.importance.currentText(),
+                "q": float(self.q.value()),
+            }
         p = _prefs()
+        p.SetBool("Wind", self.wind.isChecked())
+        p.SetFloat("WindVb0", float(self.v_b0.value()))
+        p.SetString("WindTerrain", self.terrain.currentText())
+        p.SetBool("Quake", self.quake.isChecked())
+        p.SetFloat("QuakeAgR", float(self.a_gR.value()))
+        p.SetString("QuakeGround", self.ground.currentText())
+        p.SetString("QuakeImportance", self.importance.currentText())
+        p.SetFloat("QuakeQ", float(self.q.value()))
         p.SetString("Country", out["country"])
         p.SetString("Supports", out["supports"])
         p.SetString("UseCategory", out["use_category"])

@@ -13,12 +13,18 @@ Only what the calculation needs leaves the computer:
   (e.g. ``HEB200``) and the direction of its web in space;
 * the concrete class or steel grade found in the material name (e.g. ``C30/37``,
   ``S355``), not the name itself;
-* the joint stiffness the user typed in the Aedis properties, if any.
+* the joint stiffness the user typed in the Aedis properties, if any;
+* for a concrete wall or slab: the four corners of its middle surface and its thickness.
 
 A member is read only if it is a BIM ``Structure`` with IFC type Beam, Column or Member,
 its axis lies inside its solid, and its solid is a rectangular prism along the axis (volume
 b·h·L within 1 %) or a steel profile whose height matches the solid; every other object is
 listed as skipped, with the reason.
+
+A wall or slab (a BIM ``Wall``, or a ``Structure`` with IFC type Slab or Wall) is read if
+its material is concrete (a class such as ``C30/37`` or the word "concrete" in its name:
+a wall with no material may be a partition) and its solid is a plain box: two large
+parallel faces with four corners and no openings, volume = area × thickness within 1 %.
 """
 
 from __future__ import annotations
@@ -28,6 +34,8 @@ from typing import Any
 
 FORMAT = "aedis-members/1"
 MEMBER_TYPES = ("Beam", "Column", "Member")
+SURFACE_TYPES = ("Slab", "Wall")
+CONCRETE_WORDS = ("concrete", "beton", "béton", "calcestruzzo", "hormigón", "hormigon", "betão")
 VOLUME_RTOL = 0.01
 CLASS_RE = re.compile(r"C\s?(\d{2,3})\s?/\s?(\d{2,3})")
 GRADE_RE = re.compile(r"\bS\s?(235|275|355|420|460)")
@@ -127,17 +135,76 @@ def steel_profile(obj: Any, vector: Any) -> tuple[str, Any, float] | None:
     return name, base.Placement.Rotation.multVec(local), height
 
 
+def is_concrete(obj: Any) -> bool:
+    low = " ".join(_material_names(obj)).lower()
+    return concrete_class(obj) is not None or any(w in low for w in CONCRETE_WORDS)
+
+
+def mid_surface(obj: Any, tol_mm: float = 1.0) -> tuple[list[list[float]], float] | str:
+    """(four corners of the middle surface in global mm, thickness), or why not."""
+    shape = obj.Shape
+    if not shape.Solids:
+        return "no solid"
+    parent = obj.getParentGeoFeatureGroup()
+    m = _global_placement(parent) if parent is not None else None
+    faces = [f for f in shape.Faces if type(f.Surface).__name__ == "Plane"]
+    if not faces:
+        return "no flat faces"
+    big = max(faces, key=lambda f: f.Area)
+    verts = [v.Point for v in big.OuterWire.OrderedVertexes]
+    if len(big.Wires) != 1 or len(verts) != 4:
+        return ("its main face is not a plain four-sided shape (openings and other shapes "
+                "are not supported yet)")  # fmt: skip
+    n = big.normalAt(0, 0)
+    n.normalize()
+    opposite = [f for f in faces if f is not big and abs(f.Area - big.Area) <= 0.01 * big.Area
+                and f.normalAt(0, 0).dot(n) < -0.999]  # fmt: skip
+    if not opposite:
+        return "no opposite face of the same size"
+    t = abs((opposite[0].Vertexes[0].Point - verts[0]).dot(n))
+    if t <= tol_mm or abs(shape.Volume - big.Area * t) > 0.01 * big.Area * t:
+        return "the solid is not a plain box"
+    mid = [p - n * (t / 2) for p in verts]
+    if m is not None:
+        mid = [m.multVec(p) for p in mid]
+    return [[p.x, p.y, p.z] for p in mid], t
+
+
+def read_surface(obj: Any, kind: str, tol_mm: float = 1.0) -> dict[str, Any] | str:
+    """The surface item of a concrete wall or slab, or why it is skipped."""
+    if not is_concrete(obj):
+        return ("no concrete material (to include it, give it a material whose name says "
+                "concrete and its class, e.g. C30/37)")  # fmt: skip
+    got = mid_surface(obj, tol_mm)
+    if isinstance(got, str):
+        return got
+    corners, t = got
+    cls = concrete_class(obj)
+    return {"label": obj.Name, "guid": str(getattr(obj, "GlobalId", "") or obj.Name),
+            "ifc_type": kind, "corners": corners, "thickness": t,
+            "materials": [cls] if cls else ["concrete"]}  # fmt: skip
+
+
 def read_members(doc: Any, tol_mm: float = 1.0) -> tuple[dict[str, Any], list[str]]:
     """The member list of ``doc`` and the list of skipped objects (with reasons)."""
     import FreeCAD as App
 
     members: list[dict[str, Any]] = []
+    surfaces: list[dict[str, Any]] = []
     skipped: list[str] = []
     for obj in doc.Objects:
-        if getattr(getattr(obj, "Proxy", None), "Type", None) != "Structure":
+        kind = getattr(getattr(obj, "Proxy", None), "Type", None)
+        if kind not in ("Structure", "Wall"):
             continue
         ifc_type = getattr(obj, "IfcType", None)
         name = obj.Name
+        if kind == "Wall" or ifc_type in SURFACE_TYPES:
+            item = read_surface(obj, "Wall" if kind == "Wall" else str(ifc_type), tol_mm)
+            if isinstance(item, str):
+                skipped.append(f"{name}: {item}")
+            else:
+                surfaces.append(item)
+            continue
         if ifc_type not in MEMBER_TYPES:
             skipped.append(f"{name}: IFC type {ifc_type}, not a beam, column or member")
             continue
@@ -213,5 +280,6 @@ def read_members(doc: Any, tol_mm: float = 1.0) -> tuple[dict[str, Any], list[st
         "format": FORMAT,
         "name": "FreeCAD model",
         "members": members,
+        "surfaces": surfaces,
         "skipped": skipped,
     }, skipped

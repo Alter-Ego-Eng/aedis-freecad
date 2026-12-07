@@ -13,8 +13,10 @@ The calculations run on the Aedis server (https://mcp.aego.ai). The add-on:
 
 1. reads the BIM `Structure` objects with IFC type Beam, Column or Member: concrete
    members with a rectangular section, and steel members drawn from FreeCAD's profiles
-   (IPE, HEA, HEB, HEM, RHS, SHS, CHS). The concrete class or steel grade comes from the
-   material name (e.g. "Concrete C30/37", "Steel S355");
+   (IPE, HEA, HEB, HEM, RHS, SHS, CHS); and concrete walls and slabs that are plain
+   boxes (no openings yet). The concrete class or steel grade comes from the material
+   name (e.g. "Concrete C30/37", "Steel S355"). A wall or slab with no concrete material
+   is left out: it may be a partition;
 2. asks you for the country, the supports, the floor loads and, if you want them, the
    wind and the earthquake;
 3. sends the member geometry and these inputs to the server, which builds the analysis
@@ -31,9 +33,12 @@ from your national maps: the add-on does not guess them.
 ## What is sent, and when
 
 Nothing is sent until you sign in, agree to the data notice and run a check. Then, for
-each beam and column: its two end points, its width and depth, the concrete class found
-in its material name (e.g. C30/37), its internal FreeCAD name and its IFC GlobalId; plus
-the supports, loads and country you type. Object labels, the document name and other
+each beam and column: its two end points, its width and depth (or, for steel, the
+profile name and the direction of its web), the concrete class or steel grade found in
+its material name (e.g. C30/37, S355), its internal FreeCAD name and its IFC GlobalId; for
+each concrete wall and slab: the four corners of its middle surface, its thickness, the
+concrete class, its internal name and GlobalId; plus the supports, loads and country you
+type. Object labels, the document name and other
 objects are not sent.
 
 The files are kept in your private Aedis workspace in the EU (Google Cloud, Belgium) and

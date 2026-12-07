@@ -23,7 +23,7 @@ from freecad.aedis.results import annotate, clear_results
 from freecad.aedis.workflow import LOAD_DEFAULTS, WIND_TERRAINS, run
 from PySide import QtCore, QtGui, QtWidgets
 
-CONSENT_VERSION = 1
+CONSENT_VERSION = 2  # 2: steel profiles, walls and slabs
 TERMS_URL = "https://mcp.aego.ai/terms"
 PRIVACY_URL = "https://mcp.aego.ai/privacy"
 DRAFT_NOTE = (
@@ -33,8 +33,11 @@ DRAFT_NOTE = (
 CONSENT_TEXT = f"""<p><b>What the Aedis add-on sends to the Aedis server</b>
 (<a href="{DEFAULT_URL}">{DEFAULT_URL}</a>), only when you run a check:</p>
 <ul>
-<li>for each beam and column: its two end points, its width and depth, the concrete class
-found in its material name (e.g. C30/37), its internal FreeCAD name and its IFC GlobalId;</li>
+<li>for each beam and column: its two end points, its width and depth (for steel: the
+profile name and the direction of its web), the concrete class or steel grade found in its
+material name (e.g. C30/37, S355), its internal FreeCAD name and its IFC GlobalId;</li>
+<li>for each concrete wall and slab: the four corners of its middle surface, its
+thickness, the concrete class, its internal FreeCAD name and its IFC GlobalId;</li>
 <li>the supports, loads and country you type in the Aedis dialog.</li>
 </ul>
 <p>Not sent: object labels, the document name, other objects, your files.</p>
@@ -374,12 +377,13 @@ class Verify(_Command):
         if not here and not _consented() and not ask_consent():
             return
         members, skipped = read_members(doc)
-        if not members["members"]:
+        if not members["members"] and not members["surfaces"]:
             QtWidgets.QMessageBox.warning(
                 mw,
                 "Aedis",
-                "No beam or column to check. Aedis reads BIM Structure objects "
-                "with IFC type Beam, Column or Member and a rectangular section."
+                "Nothing to check. Aedis reads BIM Structure objects with IFC type Beam, "
+                "Column or Member (a rectangular section or a steel profile), and concrete "
+                "walls and slabs."
                 + ("\n\nSkipped:\n" + "\n".join(skipped[:20]) if skipped else ""),
             )
             return

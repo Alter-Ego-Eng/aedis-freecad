@@ -8,13 +8,17 @@ Only what the calculation needs leaves the computer:
 * the internal object name (e.g. ``Structure001``) and the IFC GlobalId, to put the
   results back on the right object; never the labels or the document name;
 * the two end points of the structural axis, in mm, in global coordinates;
-* the section width b and depth h, measured on the solid;
-* the concrete class found in the material name (e.g. ``C30/37``), not the name itself;
+* the section width b and depth h, measured on the solid; or, for a steel member drawn
+  from one of FreeCAD's profiles (IPE, HEA, HEB, HEM, RHS, SHS, CHS), the profile name
+  (e.g. ``HEB200``) and the direction of its web in space;
+* the concrete class or steel grade found in the material name (e.g. ``C30/37``,
+  ``S355``), not the name itself;
 * the joint stiffness the user typed in the Aedis properties, if any.
 
 A member is read only if it is a BIM ``Structure`` with IFC type Beam, Column or Member,
 its axis lies inside its solid, and its solid is a rectangular prism along the axis (volume
-b·h·L within 1 %); every other object is listed as skipped, with the reason.
+b·h·L within 1 %) or a steel profile whose height matches the solid; every other object is
+listed as skipped, with the reason.
 """
 
 from __future__ import annotations
@@ -26,6 +30,9 @@ FORMAT = "aedis-members/1"
 MEMBER_TYPES = ("Beam", "Column", "Member")
 VOLUME_RTOL = 0.01
 CLASS_RE = re.compile(r"C\s?(\d{2,3})\s?/\s?(\d{2,3})")
+GRADE_RE = re.compile(r"\bS\s?(235|275|355|420|460)")
+#: trailing "_" or "_001" FreeCAD adds to profile labels
+LABEL_SUFFIX = re.compile(r"_\d*$")
 #: Aedis properties (kN·m/rad, 0 = hinge) -> server keys
 SPRING_PROPS = {
     "AedisSpringStartY": "spring_i_y",
@@ -67,19 +74,57 @@ def _section_axes(d: Any, vector: Any) -> tuple[Any, Any]:
     return h_dir, d.cross(h_dir)
 
 
-def concrete_class(obj: Any) -> str | None:
-    """First concrete class (``C30/37``) in the names of the object's material(s)."""
+def _material_names(obj: Any) -> list[str]:
     mats = []
     m = getattr(obj, "Material", None)
     if m is not None:
         mats.append(m)
         mats.extend(getattr(m, "Materials", None) or [])
+    out = []
     for mat in mats:
         data = getattr(mat, "Material", None) or {}
-        for name in (getattr(mat, "Label", ""), data.get("Name", ""), data.get("StandardCode", "")):
-            if found := CLASS_RE.search(str(name or "")):
-                return f"C{found.group(1)}/{found.group(2)}"
+        out += [str(getattr(mat, "Label", "") or ""), str(data.get("Name", "") or ""),
+                str(data.get("StandardCode", "") or "")]  # fmt: skip
+    return out
+
+
+def concrete_class(obj: Any) -> str | None:
+    """First concrete class (``C30/37``) in the names of the object's material(s)."""
+    for name in _material_names(obj):
+        if found := CLASS_RE.search(name):
+            return f"C{found.group(1)}/{found.group(2)}"
     return None
+
+
+def steel_grade(obj: Any) -> str | None:
+    """First structural steel grade (``S355``) in the names of the object's material(s)."""
+    for name in _material_names(obj):
+        if found := GRADE_RE.search(name.upper()):
+            return f"S{found.group(1)}"
+    return None
+
+
+def steel_profile(obj: Any, vector: Any) -> tuple[str, Any, float] | None:
+    """(profile name, depth direction in the profile's plane, height) when the object is
+    built from one of FreeCAD's profiles, else None. The depth is the axis of the profile
+    whose extent is its Height (FreeCAD draws I sections with the web along the profile's
+    Y and rectangular tubes with the height along X); none for a circular tube."""
+    base = getattr(obj, "Base", None)
+    if base is None or getattr(getattr(base, "Proxy", None), "Type", None) != "Profile":
+        return None
+    name = LABEL_SUFFIX.sub("", str(base.Label)).replace(" ", "")
+    if hasattr(base, "OutsideDiameter"):
+        return name, None, float(base.OutsideDiameter)
+    height = float(getattr(base, "Height", 0.0))
+    inv = base.Placement.inverse()
+    pts = [inv.multVec(v.Point) for v in base.Shape.Vertexes]
+    ext = [max(p[i] for p in pts) - min(p[i] for p in pts) for i in (0, 1)]
+    on_x, on_y = (abs(e - height) <= 0.5 for e in ext)
+    if hasattr(base, "FlangeThickness"):  # I/H: web along Y unless only X matches
+        local = vector(1, 0, 0) if on_x and not on_y else vector(0, 1, 0)
+    else:  # rectangular tube: height along X unless only Y matches
+        local = vector(0, 1, 0) if on_y and not on_x else vector(1, 0, 0)
+    return name, base.Placement.Rotation.multVec(local), height
 
 
 def read_members(doc: Any, tol_mm: float = 1.0) -> tuple[dict[str, Any], list[str]]:
@@ -116,6 +161,33 @@ def read_members(doc: Any, tol_mm: float = 1.0) -> tuple[dict[str, Any], list[st
             skipped.append(f"{name}: zero-length axis")
             continue
         d = (end - start) * (1.0 / length)
+        props = set(getattr(obj, "PropertiesList", []) or [])
+        springs = {key: float(getattr(obj, p)) for p, key in SPRING_PROPS.items() if p in props}
+        steel = steel_profile(obj, App.Vector)
+        if steel is not None:
+            name_p, depth_local, height = steel
+            item: dict[str, Any] = {"label": name, "guid": str(getattr(obj, "GlobalId", "") or name),
+                                    "ifc_type": ifc_type, "start": [start.x, start.y, start.z],
+                                    "end": [end.x, end.y, end.z], "profile": name_p}  # fmt: skip
+            if depth_local is not None:
+                depth = gpl.Rotation.multVec(depth_local)
+                depth = depth - d * depth.dot(d)
+                if depth.Length < 1e-6:
+                    skipped.append(f"{name}: the profile is not across its axis")
+                    continue
+                depth.normalize()
+                ext = max(p.dot(depth) for p in pts) - min(p.dot(depth) for p in pts)
+                if abs(ext - height) > tol_mm + 0.5:
+                    skipped.append(f"{name}: the solid ({ext:.1f} mm) does not match the "
+                                   f"height of profile {name_p} ({height:g} mm)")  # fmt: skip
+                    continue
+                item["depth_dir"] = [depth.x, depth.y, depth.z]
+            grade = steel_grade(obj)
+            item["materials"] = [grade] if grade else []
+            if springs:
+                item["springs"] = springs
+            members.append(item)
+            continue
         h_dir, b_dir = _section_axes(d, App.Vector)
         h = max(p.dot(h_dir) for p in pts) - min(p.dot(h_dir) for p in pts)
         b = max(p.dot(b_dir) for p in pts) - min(p.dot(b_dir) for p in pts)
@@ -123,8 +195,6 @@ def read_members(doc: Any, tol_mm: float = 1.0) -> tuple[dict[str, Any], list[st
         if abs(volume - b * h * length) > VOLUME_RTOL * b * h * length:
             skipped.append(f"{name}: the solid is not a rectangular prism along its axis")
             continue
-        props = set(getattr(obj, "PropertiesList", []) or [])
-        springs = {key: float(getattr(obj, p)) for p, key in SPRING_PROPS.items() if p in props}
         cls = concrete_class(obj)
         members.append(
             {

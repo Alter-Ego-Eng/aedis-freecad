@@ -11,8 +11,10 @@ signs for you.
 
 The calculations run on the Aedis server (https://mcp.aego.ai). The add-on:
 
-1. reads the BIM `Structure` objects with IFC type Beam, Column or Member and a
-   rectangular section;
+1. reads the BIM `Structure` objects with IFC type Beam, Column or Member: concrete
+   members with a rectangular section, and steel members drawn from FreeCAD's profiles
+   (IPE, HEA, HEB, HEM, RHS, SHS, CHS). The concrete class or steel grade comes from the
+   material name (e.g. "Concrete C30/37", "Steel S355");
 2. asks you for the country, the supports, the floor loads and, if you want them, the
    wind and the earthquake;
 3. sends the member geometry and these inputs to the server, which builds the analysis

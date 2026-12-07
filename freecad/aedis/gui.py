@@ -16,7 +16,7 @@ from typing import Any
 
 import FreeCAD as App
 import FreeCADGui as Gui
-from freecad.aedis import ICON, PREFS
+from freecad.aedis import ICON, PREFS, local
 from freecad.aedis.client import DEFAULT_URL, AedisCloud, CloudError
 from freecad.aedis.members import read_members
 from freecad.aedis.results import annotate, clear_results
@@ -58,6 +58,25 @@ def _main_window() -> Any:
 
 def _cloud() -> AedisCloud:
     return AedisCloud(DEFAULT_URL)
+
+
+def mode() -> str:
+    """ "local" (this computer, needs the Aedis library installed) or "cloud" (the Aedis
+    server). Default: local where the library is installed, since nothing leaves the PC."""
+    has_local = local.available()
+    chosen = _prefs().GetString("Mode", "local" if has_local else "cloud")
+    return "local" if chosen == "local" and has_local else "cloud"
+
+
+def _local_folder(doc: Any) -> Path:
+    if doc.FileName:
+        p = Path(doc.FileName)
+        return p.with_name(f"{p.stem}_aedis")
+    return Path(App.getUserAppDataDir()) / "Aedis" / f"{doc.Name}_aedis"
+
+
+def _backend(doc: Any) -> Any:
+    return local.LocalAedis(_local_folder(doc)) if mode() == "local" else _cloud()
 
 
 def _consented() -> bool:
@@ -185,12 +204,43 @@ class _Command:
         return App.ActiveDocument is not None
 
 
+class Mode(_Command):
+    menu = "Where checks run"
+    tip = "On this computer (Aedis installed here, no internet needed) or on the Aedis server."
+
+    def IsActive(self) -> bool:
+        return True
+
+    def Activated(self) -> None:
+        has_local = local.available()
+        here = "On this computer (nothing is sent)"
+        if not has_local:
+            here += ": the Aedis library is not installed here"
+        server = f"On the Aedis server ({DEFAULT_URL}, needs internet and a sign-in)"
+        choices = [here, server]
+        current = 0 if mode() == "local" else 1
+        choice, ok = QtWidgets.QInputDialog.getItem(
+            _main_window(), "Aedis", "Where should the checks run?", choices, current, False
+        )
+        if not ok:
+            return
+        if choice == here and not has_local:
+            QtWidgets.QMessageBox.warning(
+                _main_window(),
+                "Aedis",
+                "The Aedis library is not installed in this FreeCAD. Ask your Aedis "
+                "administrator for the in-house installation.",
+            )
+            return
+        _prefs().SetString("Mode", "local" if choice == here else "cloud")
+
+
 class SignIn(_Command):
     menu = "Sign in to Aedis"
     tip = "Sign in with your e-mail address (opens your browser)."
 
     def IsActive(self) -> bool:
-        return True
+        return mode() == "cloud"
 
     def Activated(self) -> None:
         cloud = _cloud()
@@ -217,7 +267,7 @@ class SignOut(_Command):
     tip = "Forget the Aedis sign-in on this computer."
 
     def IsActive(self) -> bool:
-        return True
+        return mode() == "cloud"
 
     def Activated(self) -> None:
         _cloud().sign_out()
@@ -238,20 +288,21 @@ class Privacy(_Command):
 class Verify(_Command):
     menu = "Check the structure (DRAFT)"
     tip = (
-        "Send the beams and columns to Aedis with the supports and loads you give, check "
-        "every member against the design code, and show the utilisation on the model."
+        "Check every beam and column against the design code, with the supports and loads "
+        "you give, and show the utilisation on the model."
     )
 
     def Activated(self) -> None:
         doc = App.ActiveDocument
         mw = _main_window()
-        cloud = _cloud()
-        if not cloud.signed_in:
+        here = mode() == "local"
+        cloud = _backend(doc)
+        if not here and not cloud.signed_in:
             QtWidgets.QMessageBox.information(
                 mw, "Aedis", "Please sign in first (Aedis > Sign in to Aedis)."
             )
             return
-        if not _consented() and not ask_consent():
+        if not here and not _consented() and not ask_consent():
             return
         members, skipped = read_members(doc)
         if not members["members"]:
@@ -270,7 +321,7 @@ class Verify(_Command):
         _background(
             lambda progress: run(cloud, members, loads, progress),
             lambda out: _show_results(doc, out, skipped),
-            "Checking with Aedis…",
+            "Checking on this computer…" if here else "Checking with Aedis…",
             with_progress=True,
         )
 
@@ -399,12 +450,13 @@ def _report_window(text: str, path: str) -> None:
 
 
 COMMANDS = {
-    "Aedis_SignIn": SignIn(),
     "Aedis_Verify": Verify(),
+    "Aedis_SignIn": SignIn(),
     "Aedis_ShowReport": ShowReport(),
     "Aedis_ClearResults": ClearResults(),
     "Aedis_Privacy": Privacy(),
     "Aedis_SignOut": SignOut(),
+    "Aedis_Mode": Mode(),
 }
 
 

@@ -35,11 +35,28 @@ See the [privacy notice](https://mcp.aego.ai/privacy) and the
 [terms of use](https://mcp.aego.ai/terms). "Aedis > Privacy" shows the notice again and
 lets you withdraw your agreement.
 
+## Offline use (in-house installations)
+
+On computers without internet, the same commands can run on the computer itself, where
+the Aedis library is installed in FreeCAD's Python (licensed in-house installations; the
+library is not part of this add-on; the in-house offline package installs it into
+FreeCAD's user folder, `AedisLib`). Choose "Aedis > Where checks run > On this computer".
+Then nothing is sent and no sign-in is needed; the files go to a folder next to the
+FreeCAD document (`<name>_aedis/`).
+
 ## Install
 
 FreeCAD 1.0 or later, with the BIM workbench. Until the add-on is in the FreeCAD Addon
-Manager, clone this repository into your FreeCAD `Mod` folder and restart FreeCAD. Then
-choose the Aedis workbench and run "Sign in to Aedis".
+Manager (planned for January 2027):
+
+1. Download this add-on: green **Code** button above, then **Download ZIP**.
+2. Find your FreeCAD `Mod` folder. In FreeCAD, open **View → Panels → Python console** and
+   type `App.getUserAppDataDir()`: the `Mod` folder is inside the folder it shows (create
+   it if it is not there).
+3. Unzip the download into the `Mod` folder, so that you get `Mod/aedis-freecad-main/`.
+4. Restart FreeCAD, choose the **Aedis** workbench and run **Sign in to Aedis**.
+
+With git you can instead clone this repository into the `Mod` folder.
 
 ## Licence and support
 

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # SPDX-FileCopyrightText: 2026 Alter Ego Engineering
-"""One verification on the Aedis server, without the GUI:
+"""One verification, on the Aedis server or on this computer (local mode), without
+the GUI:
 
 1. upload the member list to the user's private Aedis workspace;
 2. ``project_from_members``: the server builds the analysis model (supports, loads,
@@ -54,7 +55,7 @@ def run(
         raise ValueError(f"unknown load inputs: {sorted(unknown)}")
     args = {k: v for k, v in loads.items() if v is not None and v != ""}
     base = folder(members, args)
-    progress("Sending the beams and columns to Aedis…")
+    progress("Preparing the beams and columns…")
     cloud.upload(json.dumps(members), f"{base}/members.json")
     progress("Building the analysis model…")
     built = cloud.call(

@@ -38,6 +38,9 @@ LOAD_DEFAULTS: dict[str, Any] = {
     "wind_terrain": None,
     #: EN 1998-1 inputs of frame3d_verify: {a_gR [g], ground, importance, q}, or None
     "seismic": None,
+    #: soil of frame3d_foundations: {phi_k_deg and c_k_kPa, or cu_k_kPa; gamma_soil_kN_m3,
+    #: depth_m}, or None for no footings
+    "foundations": None,
 }
 #: terrain categories of the wind, per national annex (the country picks it)
 WIND_TERRAINS: dict[str, list[str]] = {
@@ -67,6 +70,7 @@ def run(
     args = {k: v for k, v in loads.items() if v is not None and v != ""}
     base = folder(members, args)
     seismic = args.pop("seismic", None)
+    soil = args.pop("foundations", None)
     progress("Preparing the beams and columns…")
     cloud.upload(json.dumps(members), f"{base}/members.json")
     progress("Building the analysis model…")
@@ -87,9 +91,19 @@ def run(
     res = ver["result"]
     progress("Reading the DRAFT report…")
     report = cloud.read(res["report_path"])
+    found = None
+    if soil:
+        progress("Sizing the footings…")
+        fnd = cloud.call(
+            "frame3d_foundations",
+            {"project_path": f"{base}/model.json", "report_path": f"{base}/foundations.md", **soil},
+        )
+        found = fnd["result"]
+        report += "\n\n" + cloud.read(found["report_path"])
     return {
         "build": built["result"],
         "verification": res,
+        "foundations": found,
         "report": report,
         "disclaimer": ver.get("disclaimer", ""),
         "cached": bool(ver.get("cached")),

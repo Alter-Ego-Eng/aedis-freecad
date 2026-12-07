@@ -10,6 +10,10 @@ object name; results with no matching object are listed, never guessed.
 Colours (a display aid only): green (η = 0) to yellow (0.75) to orange (1.0); red when any
 check fails; grey when not checked. "Clear results" removes the properties and restores
 the colours.
+
+Footings sized by the server are drawn as plain boxes in the group "Aedis footings": green
+when they pass, red when they fail. They are a DRAFT proposal, not BIM objects; "Clear
+results" deletes them.
 """
 
 from __future__ import annotations
@@ -91,9 +95,53 @@ def annotate(
     return {"annotated": done, "unmatched": missing}
 
 
+FOOTING_GROUP = "AedisFootings"
+
+
+def draw_footings(doc: Any, footings: list[dict[str, Any]]) -> list[str]:
+    """Draw ``footings`` (from frame3d_foundations: centre_mm, angle_deg, B_m, L_m, h_m,
+    top_z_mm) as boxes in a new group, replacing the previous ones; returns their names."""
+    import FreeCAD as App
+
+    _remove_footings(doc)
+    group = doc.addObject("App::DocumentObjectGroup", FOOTING_GROUP)
+    group.Label = "Aedis footings (DRAFT)"
+    names = []
+    for f in footings:
+        box = doc.addObject("Part::Box", "AedisFooting")
+        box.Label = f"{f['id']} {f['B_m']:.2f}x{f['L_m']:.2f}x{f['h_m']:.2f} m (DRAFT)"
+        length, width, h = f["L_m"] * 1e3, f["B_m"] * 1e3, f["h_m"] * 1e3
+        box.Length, box.Width, box.Height = length, width, h
+        rot = App.Rotation(App.Vector(0, 0, 1), float(f["angle_deg"]))
+        c = App.Vector(f["centre_mm"][0], f["centre_mm"][1], float(f["top_z_mm"]))
+        box.Placement = App.Placement(c + rot.multVec(App.Vector(-length / 2, -width / 2, -h)), rot)
+        box.addProperty("App::PropertyString", "AedisStatus", PROPERTY_GROUP, "PASS / FAIL (DRAFT)")
+        box.AedisStatus = str(f.get("status", ""))
+        box.setEditorMode("AedisStatus", 1)
+        vo = getattr(box, "ViewObject", None)
+        if vo is not None and hasattr(vo, "ShapeColor"):
+            vo.ShapeColor = (0.2, 0.75, 0.2) if f.get("status") == "PASS" else (0.85, 0.0, 0.0)
+        group.addObject(box)
+        names.append(box.Name)
+    doc.recompute()
+    return names
+
+
+def _remove_footings(doc: Any) -> int:
+    group = doc.getObject(FOOTING_GROUP)
+    if group is None:
+        return 0
+    names = [o.Name for o in group.Group]
+    for n in names:
+        doc.removeObject(n)
+    doc.removeObject(FOOTING_GROUP)
+    return len(names)
+
+
 def clear_results(doc: Any) -> int:
-    """Remove the Aedis result properties and restore the colours; returns the count."""
-    n = 0
+    """Remove the Aedis result properties and the drawn footings and restore the
+    colours; returns the count of objects cleaned."""
+    n = _remove_footings(doc)
     saved = _ORIGINAL.pop(doc.Name, {})
     for obj in doc.Objects:
         props = [p for p in PROPERTIES if p in getattr(obj, "PropertiesList", [])]

@@ -13,16 +13,19 @@ The calculations run on the Aedis server (https://mcp.aego.ai). The add-on:
 
 1. reads the BIM `Structure` objects with IFC type Beam, Column or Member: concrete
    members with a rectangular section, and steel members drawn from FreeCAD's profiles
-   (IPE, HEA, HEB, HEM, RHS, SHS, CHS); and concrete walls and slabs that are plain
-   boxes (no openings yet). The concrete class or steel grade comes from the material
-   name (e.g. "Concrete C30/37", "Steel S355"). A wall or slab with no concrete material
-   is left out: it may be a partition;
+   (IPE, HEA, HEB, HEM, RHS, SHS, CHS); and concrete walls and slabs of constant
+   thickness with a rectangular outline and rectangular openings (windows, doors,
+   shafts). The concrete class or steel grade comes from the material name (e.g.
+   "Concrete C30/37", "Steel S355"). A wall or slab with no concrete material is left
+   out: it may be a partition;
 2. asks you for the country, the supports, the floor loads and, if you want them, the
-   wind and the earthquake;
+   wind, the earthquake and the soil for the footings;
 3. sends the member geometry and these inputs to the server, which builds the analysis
    model, runs the analysis and checks every member;
 4. writes the results onto the objects (group "Aedis" in the property editor), colours
-   them by utilisation and shows the report.
+   them by utilisation and shows the report. If you gave the soil, it also draws the
+   footings it sized as boxes in the group "Aedis footings (DRAFT)": green if they pass,
+   red if they fail. "Clear results" removes them.
 
 Wind (EN 1991-1-4, with the German or French annex where the country asks for it) acts on
 the outer walls of the building's bounding box, as forces at each floor, from four
@@ -30,15 +33,21 @@ directions. Earthquake (EN 1998-1) is a response-spectrum analysis of the whole 
 You give the site values (basic wind velocity, terrain, ground acceleration, ground type)
 from your national maps: the add-on does not guess them.
 
+Footings (EN 1997-1, with the national rules where Aedis has them): a square pad under
+each column and a strip under each wall standing on the ground, each the smallest size
+(5 cm steps) that the soil can carry in every load combination. You give the soil: sand
+or gravel (friction angle) or clay (undrained shear strength), its weight and the depth
+of the footings. Their reinforcement and settlement are not designed: the report says so.
+
 ## What is sent, and when
 
 Nothing is sent until you sign in, agree to the data notice and run a check. Then, for
 each beam and column: its two end points, its width and depth (or, for steel, the
 profile name and the direction of its web), the concrete class or steel grade found in
 its material name (e.g. C30/37, S355), its internal FreeCAD name and its IFC GlobalId; for
-each concrete wall and slab: the four corners of its middle surface, its thickness, the
-concrete class, its internal name and GlobalId; plus the supports, loads and country you
-type. Object labels, the document name and other
+each concrete wall and slab: the four corners of its middle surface, its thickness, two
+opposite corners of each opening, the concrete class, its internal name and GlobalId; plus
+the supports, loads, soil data and country you type. Object labels, the document name and other
 objects are not sent.
 
 The files are kept in your private Aedis workspace in the EU (Google Cloud, Belgium) and

@@ -14,7 +14,8 @@ Only what the calculation needs leaves the computer:
 * the concrete class or steel grade found in the material name (e.g. ``C30/37``,
   ``S355``), not the name itself;
 * the joint stiffness the user typed in the Aedis properties, if any;
-* for a concrete wall or slab: the four corners of its middle surface and its thickness.
+* for a concrete wall or slab: the four corners of its middle surface, its thickness and
+  two opposite corners of each opening.
 
 A member is read only if it is a BIM ``Structure`` with IFC type Beam, Column or Member,
 its axis lies inside its solid, and its solid is a rectangular prism along the axis (volume
@@ -23,8 +24,9 @@ listed as skipped, with the reason.
 
 A wall or slab (a BIM ``Wall``, or a ``Structure`` with IFC type Slab or Wall) is read if
 its material is concrete (a class such as ``C30/37`` or the word "concrete" in its name:
-a wall with no material may be a partition) and its solid is a plain box: two large
-parallel faces with four corners and no openings, volume = area × thickness within 1 %.
+a wall with no material may be a partition) and its solid has a constant thickness: two
+large parallel faces, volume = area × thickness within 1 %, a rectangular outline and
+rectangular openings (windows, doors, shafts), which are sent as two opposite corners.
 """
 
 from __future__ import annotations
@@ -140,8 +142,12 @@ def is_concrete(obj: Any) -> bool:
     return concrete_class(obj) is not None or any(w in low for w in CONCRETE_WORDS)
 
 
-def mid_surface(obj: Any, tol_mm: float = 1.0) -> tuple[list[list[float]], float] | str:
-    """(four corners of the middle surface in global mm, thickness), or why not."""
+def mid_surface(obj: Any, tol_mm: float = 1.0) -> tuple[list[list[float]], float, list[Any]] | str:
+    """(four corners of the middle surface in global mm, thickness, openings as pairs of
+    opposite corners), or why the object cannot be read. Openings are the parts missing
+    from the rectangle around the main face; each must be a rectangle."""
+    import Part
+
     shape = obj.Shape
     if not shape.Solids:
         return "no solid"
@@ -151,23 +157,44 @@ def mid_surface(obj: Any, tol_mm: float = 1.0) -> tuple[list[list[float]], float
     if not faces:
         return "no flat faces"
     big = max(faces, key=lambda f: f.Area)
-    verts = [v.Point for v in big.OuterWire.OrderedVertexes]
-    if len(big.Wires) != 1 or len(verts) != 4:
-        return ("its main face is not a plain four-sided shape (openings and other shapes "
-                "are not supported yet)")  # fmt: skip
     n = big.normalAt(0, 0)
     n.normalize()
     opposite = [f for f in faces if f is not big and abs(f.Area - big.Area) <= 0.01 * big.Area
                 and f.normalAt(0, 0).dot(n) < -0.999]  # fmt: skip
     if not opposite:
         return "no opposite face of the same size"
-    t = abs((opposite[0].Vertexes[0].Point - verts[0]).dot(n))
+    o = big.Vertexes[0].Point
+    t = abs((opposite[0].Vertexes[0].Point - o).dot(n))
     if t <= tol_mm or abs(shape.Volume - big.Area * t) > 0.01 * big.Area * t:
-        return "the solid is not a plain box"
-    mid = [p - n * (t / 2) for p in verts]
+        return "the solid is not a plain slab or wall of constant thickness"
+    edge = max(big.OuterWire.Edges, key=lambda e: e.Length)
+    u = edge.Vertexes[-1].Point - edge.Vertexes[0].Point
+    u.normalize()
+    v = n.cross(u)
+    pts = [p.Point for p in big.Vertexes]
+    us, vs = [(p - o).dot(u) for p in pts], [(p - o).dot(v) for p in pts]
+
+    def at(a: float, b: float) -> Any:
+        return o + u * a + v * b - n * (t / 2)  # on the middle surface
+
+    rect = [at(min(us), min(vs)), at(max(us), min(vs)), at(max(us), max(vs)), at(min(us), max(vs))]
+    holes: list[Any] = []
+    if abs((max(us) - min(us)) * (max(vs) - min(vs)) - big.Area) > 1e-3 * big.Area:
+        frame = Part.Face(
+            Part.makePolygon([*(p + n * (t / 2) for p in rect), rect[0] + n * (t / 2)])
+        )
+        for part in frame.cut(big).Faces:
+            pu = [(x.Point - o).dot(u) for x in part.Vertexes]
+            pv = [(x.Point - o).dot(v) for x in part.Vertexes]
+            if abs((max(pu) - min(pu)) * (max(pv) - min(pv)) - part.Area) > 1e-3 * part.Area + 1:
+                return ("it has an opening or an outline that is not a rectangle (not "
+                        "supported yet)")  # fmt: skip
+            holes.append((at(min(pu), min(pv)), at(max(pu), max(pv))))
     if m is not None:
-        mid = [m.multVec(p) for p in mid]
-    return [[p.x, p.y, p.z] for p in mid], t
+        rect = [m.multVec(p) for p in rect]
+        holes = [(m.multVec(a), m.multVec(b)) for a, b in holes]
+    return ([[p.x, p.y, p.z] for p in rect], t,
+            [[[a.x, a.y, a.z], [b.x, b.y, b.z]] for a, b in holes])  # fmt: skip
 
 
 def read_surface(obj: Any, kind: str, tol_mm: float = 1.0) -> dict[str, Any] | str:
@@ -178,11 +205,14 @@ def read_surface(obj: Any, kind: str, tol_mm: float = 1.0) -> dict[str, Any] | s
     got = mid_surface(obj, tol_mm)
     if isinstance(got, str):
         return got
-    corners, t = got
+    corners, t, holes = got
     cls = concrete_class(obj)
-    return {"label": obj.Name, "guid": str(getattr(obj, "GlobalId", "") or obj.Name),
+    item = {"label": obj.Name, "guid": str(getattr(obj, "GlobalId", "") or obj.Name),
             "ifc_type": kind, "corners": corners, "thickness": t,
             "materials": [cls] if cls else ["concrete"]}  # fmt: skip
+    if holes:
+        item["openings"] = holes
+    return item
 
 
 def read_members(doc: Any, tol_mm: float = 1.0) -> tuple[dict[str, Any], list[str]]:

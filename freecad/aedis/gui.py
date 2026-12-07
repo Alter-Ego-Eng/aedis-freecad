@@ -19,11 +19,11 @@ import FreeCADGui as Gui
 from freecad.aedis import ICON, PREFS, local
 from freecad.aedis.client import DEFAULT_URL, AedisCloud, CloudError
 from freecad.aedis.members import read_members
-from freecad.aedis.results import annotate, clear_results
+from freecad.aedis.results import annotate, clear_results, draw_footings
 from freecad.aedis.workflow import LOAD_DEFAULTS, WIND_TERRAINS, run
 from PySide import QtCore, QtGui, QtWidgets
 
-CONSENT_VERSION = 2  # 2: steel profiles, walls and slabs
+CONSENT_VERSION = 3  # 2: steel profiles, walls and slabs; 3: openings and soil data
 TERMS_URL = "https://mcp.aego.ai/terms"
 PRIVACY_URL = "https://mcp.aego.ai/privacy"
 DRAFT_NOTE = (
@@ -37,8 +37,9 @@ CONSENT_TEXT = f"""<p><b>What the Aedis add-on sends to the Aedis server</b>
 profile name and the direction of its web), the concrete class or steel grade found in its
 material name (e.g. C30/37, S355), its internal FreeCAD name and its IFC GlobalId;</li>
 <li>for each concrete wall and slab: the four corners of its middle surface, its
-thickness, the concrete class, its internal FreeCAD name and its IFC GlobalId;</li>
-<li>the supports, loads and country you type in the Aedis dialog.</li>
+thickness, two opposite corners of each opening, the concrete class, its internal FreeCAD
+name and its IFC GlobalId;</li>
+<li>the supports, loads, soil data and country you type in the Aedis dialog.</li>
 </ul>
 <p>Not sent: object labels, the document name, other objects, your files.</p>
 <p>The server builds the analysis model, runs the checks and keeps the files in your
@@ -204,6 +205,31 @@ class LoadsDialog(QtWidgets.QDialog):
         self.q.setValue(p.GetFloat("QuakeQ", 1.5))
         qf.addRow("Behaviour factor q (1.5: no special detailing)", self.q)
         form.addRow(self.quake)
+        # footings (EN 1997-1), sized from the support forces after the member check
+        self.found = QtWidgets.QGroupBox("Footings (EN 1997-1)")
+        self.found.setCheckable(True)
+        self.found.setChecked(p.GetBool("Footings", False))
+        ff = QtWidgets.QFormLayout(self.found)
+        self.soil = QtWidgets.QComboBox()
+        self.soil.addItem("Sand or gravel (drained: friction angle)", "drained")
+        self.soil.addItem("Clay (undrained: shear strength)", "undrained")
+        self.soil.setCurrentIndex(max(0, self.soil.findData(p.GetString("Soil", "drained"))))
+        ff.addRow("Soil", self.soil)
+        self.soil_values: dict[str, QtWidgets.QDoubleSpinBox] = {}
+        for key, label, lo, hi, dft in (
+            ("phi_k_deg", "Friction angle φ'k [°] (sand or gravel)", 15.0, 45.0, 30.0),
+            ("c_k_kPa", "Cohesion c'k [kPa] (sand or gravel)", 0.0, 200.0, 0.0),
+            ("cu_k_kPa", "Undrained shear strength cu,k [kPa] (clay)", 5.0, 500.0, 50.0),
+            ("gamma_soil_kN_m3", "Soil unit weight γ [kN/m³]", 5.0, 25.0, 18.0),
+            ("depth_m", "Footing base below the supports [m]", 0.3, 10.0, 1.0),
+        ):
+            box = QtWidgets.QDoubleSpinBox()
+            box.setRange(lo, hi)
+            box.setDecimals(2)
+            box.setValue(p.GetFloat(f"Soil_{key}", dft))
+            ff.addRow(label, box)
+            self.soil_values[key] = box
+        form.addRow(self.found)
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
         )
@@ -247,7 +273,16 @@ class LoadsDialog(QtWidgets.QDialog):
                 "importance": self.importance.currentText(),
                 "q": float(self.q.value()),
             }
+        if self.found.isChecked():
+            kind = self.soil.currentData()
+            keep = ("phi_k_deg", "c_k_kPa") if kind == "drained" else ("cu_k_kPa",)
+            out["foundations"] = {k: float(b.value()) for k, b in self.soil_values.items()
+                                  if k in keep or k in ("gamma_soil_kN_m3", "depth_m")}  # fmt: skip
         p = _prefs()
+        p.SetBool("Footings", self.found.isChecked())
+        p.SetString("Soil", self.soil.currentData())
+        for k, b in self.soil_values.items():
+            p.SetFloat(f"Soil_{k}", float(b.value()))
         p.SetBool("Wind", self.wind.isChecked())
         p.SetFloat("WindVb0", float(self.v_b0.value()))
         p.SetString("WindTerrain", self.terrain.currentText())
@@ -486,6 +521,9 @@ def _show_results(doc: Any, out: dict[str, Any], skipped: list[str]) -> None:
         report_path=str(path),
         disclaimer=out.get("disclaimer", ""),
     )
+    found = out.get("foundations")
+    if found:
+        draw_footings(doc, found.get("footings") or [])
     meta = dict(doc.Meta)
     meta["AedisReport"] = str(path)
     doc.Meta = meta
@@ -495,6 +533,11 @@ def _show_results(doc: Any, out: dict[str, Any], skipped: list[str]) -> None:
         f"Objects with results: {len(ann['annotated'])}",
         f"Report: {path}",
     ]
+    if found:
+        fs = found.get("footings") or []
+        msg.append(f"Footings: {found.get('overall', '?')}, {len(fs)} drawn in the group "
+                   "'Aedis footings (DRAFT)'")  # fmt: skip
+        msg += [f"  {n}" for n in found.get("notes") or []]
     if out.get("cached"):
         msg.append("Same model and loads as before: the saved result was used.")
     if skipped:

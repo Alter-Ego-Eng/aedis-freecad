@@ -13,7 +13,9 @@ the GUI:
    are named by their FreeCAD object and nodes by position (register EDIT-01);
 4. ``frame3d_verify``: 3D analysis and member checks for every combination, and the
    earthquake when the user gave it (EN 1998-1 response spectrum);
-5. read the DRAFT report back.
+5. read the DRAFT report back; with kept changes, also the edited model, so that the
+   members it moved, resized, added or removed can be redrawn in FreeCAD once the user
+   agrees (:mod:`freecad.aedis.redraw`, register EDIT-02).
 
 The files are named after a digest of what was sent, so running the same check again
 gets the saved result from the server instead of a new calculation.
@@ -118,6 +120,8 @@ def run(
              "note": "changes kept in the FreeCAD document, replayed after the rebuild"},
         )  # fmt: skip
         changes = list((ed.get("result") or {}).get("changes") or [])
+    #: the edited analysis model, to redraw its geometry changes in FreeCAD (EDIT-02)
+    model = cloud.read(f"{base}/model.json") if kept else None
     progress("Analysing and checking every member (this can take a few minutes)…")
     ver = cloud.call(
         "frame3d_verify",
@@ -149,4 +153,5 @@ def run(
         "cached": bool(ver.get("cached")),
         "edits": kept,
         "changes": changes,
+        "model": model,
     }

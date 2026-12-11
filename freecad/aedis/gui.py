@@ -433,7 +433,7 @@ class Verify(_Command):
         edits = kept_edits(doc)
         _background(
             lambda progress: run(cloud, members, loads, progress, edits),
-            lambda out: _show_results(doc, out, skipped),
+            lambda out: _show_results(doc, out, skipped, members),
             "Checking on this computer…" if here else "Checking with Aedis…",
             with_progress=True,
         )
@@ -547,7 +547,58 @@ def _report_file(doc: Any) -> Path:
     return Path(App.getUserAppDataDir()) / "Aedis" / f"{doc.Name}_aedis_report.md"
 
 
-def _show_results(doc: Any, out: dict[str, Any], skipped: list[str]) -> None:
+def _offer_redraw(doc: Any, members: dict[str, Any], out: dict[str, Any]) -> None:
+    """Show the members the analysis model changed and, if the user agrees, draw them
+    (register EDIT-02); nothing is drawn without the user's yes."""
+    from freecad.aedis import redraw
+
+    if not out.get("model"):
+        return
+    try:
+        changes = redraw.model_changes(members, json.loads(out["model"]))
+    except (ValueError, KeyError, TypeError) as exc:
+        App.Console.PrintWarning(f"Aedis: cannot compare with the analysis model: {exc}\n")
+        return
+    if not changes:
+        return
+    lines = [f"  {c['text']}" for c in changes[:40]]
+    more = [f"  … and {len(changes) - 40} more"] if len(changes) > 40 else []
+    bad = redraw.problems(doc, changes)
+    mw = _main_window()
+    if bad:
+        QtWidgets.QMessageBox.information(mw, "Aedis", "\n".join([
+            "The analysis model differs from the FreeCAD model:", *lines, *more, "",
+            "These cannot be drawn automatically, so nothing was drawn:",
+            *[f"  {b}" for b in bad[:20]], "",
+            "Change them in FreeCAD by hand, then use Aedis > Forget the changes to the "
+            "analysis model."]))  # fmt: skip
+        return
+    ans = QtWidgets.QMessageBox.question(mw, "Aedis", "\n".join([
+        "The analysis model differs from the FreeCAD model:", *lines, *more, "",
+        "Draw these changes in the FreeCAD model? (Edit > Undo takes them back.)"]))  # fmt: skip
+    if ans != QtWidgets.QMessageBox.Yes:
+        return
+    try:
+        done = redraw.apply_changes(doc, changes)
+    except Exception as exc:  # noqa: BLE001 - shown to the user, nothing drawn
+        QtWidgets.QMessageBox.warning(mw, "Aedis", f"Nothing was drawn: {exc}")
+        return
+    meta = dict(doc.Meta)
+    left = redraw.remaining_edits(kept_edits(doc))
+    if left:
+        meta[EDITS_KEY] = json.dumps(left)
+    else:
+        meta.pop(EDITS_KEY, None)
+    doc.Meta = meta
+    QtWidgets.QMessageBox.information(mw, "Aedis", "\n".join([
+        *done[:40], "",
+        "The geometry changes are now in the FreeCAD model; the other changes (loads, "
+        "supports…) stay kept. Check the structure again to put the results on the new "
+        "members."]))  # fmt: skip
+
+
+def _show_results(doc: Any, out: dict[str, Any], skipped: list[str],
+                  members: dict[str, Any] | None = None) -> None:  # fmt: skip
     res = out["verification"]
     path = _report_file(doc)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -591,6 +642,8 @@ def _show_results(doc: Any, out: dict[str, Any], skipped: list[str]) -> None:
     msg += ["", "How the model was built:", *notes[:30], "", DRAFT_NOTE]
     QtWidgets.QMessageBox.information(_main_window(), "Aedis", "\n".join(msg))
     _report_window(out["report"], str(path))
+    if members is not None:
+        _offer_redraw(doc, members, out)
 
 
 def _report_window(text: str, path: str) -> None:

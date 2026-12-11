@@ -48,6 +48,15 @@ after each check lists the changes applied; "Forget the changes to the analysis 
 starts again from the drawing alone. A change that no longer fits the drawing (the beam
 was deleted, the node moved) stops the check and names the change.
 
+Drawing the changes: when those changes resize, re-profile, move, add or remove beams and
+columns, the add-on lists them after the check and asks whether to draw them in FreeCAD.
+Nothing changes in your model unless you say yes; then every change is drawn in one step
+that Edit > Undo takes back, and the geometry changes leave the kept list (the loads and
+supports stay). Plain BIM structure boxes and members drawn from FreeCAD's steel profiles
+are redrawn; if one change cannot be drawn (a member with additions or subtractions, a
+profile FreeCAD has no preset for, a member the analysis split), nothing is drawn and the
+list says what to change by hand. Slabs and walls are not redrawn.
+
 ## What is sent, and when
 
 Nothing is sent until you sign in, agree to the data notice and run a check. Then, for

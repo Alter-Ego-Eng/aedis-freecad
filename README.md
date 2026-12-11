@@ -39,6 +39,15 @@ each column and a strip under each wall standing on the ground, each the smalles
 or gravel (friction angle) or clay (undrained shear strength), its weight and the depth
 of the footings. Their reinforcement and settlement are not designed: the report says so.
 
+Changes to the analysis model: if you (or your AI assistant, connected to the same Aedis
+account) change the analysis model on the server — extra loads, other supports, a hinge,
+another section — the next check from FreeCAD picks those changes up, keeps them in the
+FreeCAD document and applies them again to the model rebuilt from your drawing. Beams and
+columns are recognised by their FreeCAD object, nodes by their position. The message
+after each check lists the changes applied; "Forget the changes to the analysis model"
+starts again from the drawing alone. A change that no longer fits the drawing (the beam
+was deleted, the node moved) stops the check and names the change.
+
 ## What is sent, and when
 
 Nothing is sent until you sign in, agree to the data notice and run a check. Then, for
@@ -47,7 +56,8 @@ profile name and the direction of its web), the concrete class or steel grade fo
 its material name (e.g. C30/37, S355), its internal FreeCAD name and its IFC GlobalId; for
 each concrete wall and slab: the four corners of its middle surface, its thickness, two
 opposite corners of each opening, the concrete class, its internal name and GlobalId; plus
-the supports, loads, soil data and country you type. Object labels, the document name and other
+the supports, loads, soil data and country you type, and the changes to the analysis model
+kept in the document (made earlier on your Aedis workspace). Object labels, the document name and other
 objects are not sent.
 
 The files are kept in your private Aedis workspace in the EU (Google Cloud, Belgium) and

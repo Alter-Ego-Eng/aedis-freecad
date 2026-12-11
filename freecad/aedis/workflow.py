@@ -6,9 +6,14 @@ the GUI:
 1. upload the member list to the user's private Aedis workspace;
 2. ``project_from_members``: the server builds the analysis model (supports, floor
    loads, wind, load combinations of the country's design code);
-3. ``frame3d_verify``: 3D analysis and member checks for every combination, and the
+3. ``project_edit``: the changes made to the analysis model (loads, supports, releases,
+   sections…) replayed on the rebuilt model. They are kept in the FreeCAD document; the
+   changes made since the last run with an AI client on the model of this workspace are
+   picked up first, so a rebuild from the FreeCAD geometry does not lose them. Members
+   are named by their FreeCAD object and nodes by position (register EDIT-01);
+4. ``frame3d_verify``: 3D analysis and member checks for every combination, and the
    earthquake when the user gave it (EN 1998-1 response spectrum);
-4. read the DRAFT report back.
+5. read the DRAFT report back.
 
 The files are named after a digest of what was sent, so running the same check again
 gets the saved result from the server instead of a new calculation.
@@ -50,10 +55,32 @@ WIND_TERRAINS: dict[str, list[str]] = {
 }
 
 
-def folder(members: dict[str, Any], loads: dict[str, Any]) -> str:
-    """Workspace folder for this model and these loads (same inputs, same folder)."""
-    text = json.dumps({"members": members, "loads": loads}, sort_keys=True)
+def folder(members: dict[str, Any], loads: dict[str, Any],
+           edits: list[dict[str, Any]] | None = None) -> str:  # fmt: skip
+    """Workspace folder for this model, these loads and these model changes (same
+    inputs, same folder)."""
+    data: dict[str, Any] = {"members": members, "loads": loads}
+    if edits:
+        data["edits"] = edits
+    text = json.dumps(data, sort_keys=True)
     return f"freecad/{hashlib.sha256(text.encode()).hexdigest()[:16]}"
+
+
+def model_edits(model_json: str) -> list[dict[str, Any]]:
+    """Every change recorded in a model's edit log, oldest first, as replayable
+    operations (members by FreeCAD object, nodes by position)."""
+    log = json.loads(model_json).get("edit_log") or []
+    return [op for rec in log for op in rec.get("ops") or []]
+
+
+def pick_up_edits(cloud: Any, base: str, kept: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The kept changes plus those made since on the model of folder ``base`` (with an AI
+    client): the model's log starts with the replayed kept ones."""
+    try:
+        now = model_edits(cloud.read(f"{base}/model.json"))
+    except Exception:  # no model yet, or unreadable: keep what the document has
+        return kept
+    return now if len(now) > len(kept) and now[: len(kept)] == kept else kept
 
 
 def run(
@@ -61,14 +88,18 @@ def run(
     members: dict[str, Any],
     loads: dict[str, Any],
     progress: Callable[[str], None] = lambda _m: None,
+    edits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run the steps above; returns the build report, the verification result, the
-    report text and the disclaimer sent by the server."""
+    report text, the disclaimer sent by the server and the model changes to keep in the
+    document (``edits``)."""
     unknown = set(loads) - set(LOAD_DEFAULTS)
     if unknown:
         raise ValueError(f"unknown load inputs: {sorted(unknown)}")
     args = {k: v for k, v in loads.items() if v is not None and v != ""}
-    base = folder(members, args)
+    kept = list(edits or [])
+    kept = pick_up_edits(cloud, folder(members, args, kept), kept)
+    base = folder(members, args, kept)
     seismic = args.pop("seismic", None)
     soil = args.pop("foundations", None)
     progress("Preparing the beams and columns…")
@@ -78,6 +109,15 @@ def run(
         "project_from_members",
         {"members_path": f"{base}/members.json", "project_path": f"{base}/model.json", **args},
     )
+    changes: list[str] = []
+    if kept:
+        progress("Applying your changes to the model…")
+        ed = cloud.call(
+            "project_edit",
+            {"project_path": f"{base}/model.json", "edits": kept,
+             "note": "changes kept in the FreeCAD document, replayed after the rebuild"},
+        )  # fmt: skip
+        changes = list((ed.get("result") or {}).get("changes") or [])
     progress("Analysing and checking every member (this can take a few minutes)…")
     ver = cloud.call(
         "frame3d_verify",
@@ -107,4 +147,6 @@ def run(
         "report": report,
         "disclaimer": ver.get("disclaimer", ""),
         "cached": bool(ver.get("cached")),
+        "edits": kept,
+        "changes": changes,
     }

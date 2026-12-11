@@ -9,6 +9,7 @@ responsive; the FreeCAD objects are changed only in the GUI thread.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from pathlib import Path
@@ -23,7 +24,8 @@ from freecad.aedis.results import annotate, clear_results, draw_footings
 from freecad.aedis.workflow import LOAD_DEFAULTS, WIND_TERRAINS, run
 from PySide import QtCore, QtGui, QtWidgets
 
-CONSENT_VERSION = 3  # 2: steel profiles, walls and slabs; 3: openings and soil data
+CONSENT_VERSION = 4  # 2: steel profiles, walls and slabs; 3: openings and soil data;
+# 4: the changes to the analysis model kept in the document
 TERMS_URL = "https://mcp.aego.ai/terms"
 PRIVACY_URL = "https://mcp.aego.ai/privacy"
 DRAFT_NOTE = (
@@ -39,7 +41,9 @@ material name (e.g. C30/37, S355), its internal FreeCAD name and its IFC GlobalI
 <li>for each concrete wall and slab: the four corners of its middle surface, its
 thickness, two opposite corners of each opening, the concrete class, its internal FreeCAD
 name and its IFC GlobalId;</li>
-<li>the supports, loads, soil data and country you type in the Aedis dialog.</li>
+<li>the supports, loads, soil data and country you type in the Aedis dialog;</li>
+<li>the changes to the analysis model kept in this document (loads, supports, hinges,
+sections… made on your Aedis workspace), to apply them again.</li>
 </ul>
 <p>Not sent: object labels, the document name, other objects, your files.</p>
 <p>The server builds the analysis model, runs the checks and keeps the files in your
@@ -426,8 +430,9 @@ class Verify(_Command):
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return
         loads = dlg.loads()
+        edits = kept_edits(doc)
         _background(
-            lambda progress: run(cloud, members, loads, progress),
+            lambda progress: run(cloud, members, loads, progress, edits),
             lambda out: _show_results(doc, out, skipped),
             "Checking on this computer…" if here else "Checking with Aedis…",
             with_progress=True,
@@ -502,6 +507,39 @@ def _background(work: Any, done: Any, title: str, with_progress: bool = False) -
     threading.Thread(target=target, daemon=True).start()
 
 
+#: document metadata key of the analysis-model changes kept with the drawing (EDIT-01)
+EDITS_KEY = "AedisModelEdits"
+
+
+def kept_edits(doc: Any) -> list[dict[str, Any]]:
+    """The analysis-model changes kept in the document (none if unreadable)."""
+    try:
+        v = json.loads(doc.Meta.get(EDITS_KEY, "") or "[]")
+    except ValueError:
+        return []
+    return v if isinstance(v, list) else []
+
+
+class ForgetChanges(_Command):
+    menu = "Forget the changes to the analysis model"
+    tip = ("Drop the loads, supports and other changes made to the analysis model (with an "
+           "AI client) that are kept in this document; the next check starts from the "
+           "drawing again.")  # fmt: skip
+
+    def IsActive(self) -> bool:
+        doc = App.ActiveDocument
+        return doc is not None and bool(kept_edits(doc))
+
+    def Activated(self) -> None:
+        doc = App.ActiveDocument
+        n = len(kept_edits(doc))
+        meta = dict(doc.Meta)
+        meta.pop(EDITS_KEY, None)
+        doc.Meta = meta
+        QtWidgets.QMessageBox.information(_main_window(), "Aedis",
+                                          f"Forgot {n} change(s) to the analysis model.")  # fmt: skip
+
+
 def _report_file(doc: Any) -> Path:
     if doc.FileName:
         p = Path(doc.FileName)
@@ -526,6 +564,8 @@ def _show_results(doc: Any, out: dict[str, Any], skipped: list[str]) -> None:
         draw_footings(doc, found.get("footings") or [])
     meta = dict(doc.Meta)
     meta["AedisReport"] = str(path)
+    if out.get("edits"):
+        meta[EDITS_KEY] = json.dumps(out["edits"])
     doc.Meta = meta
     doc.recompute()
     msg = [
@@ -540,6 +580,9 @@ def _show_results(doc: Any, out: dict[str, Any], skipped: list[str]) -> None:
         msg += [f"  {n}" for n in found.get("notes") or []]
     if out.get("cached"):
         msg.append("Same model and loads as before: the saved result was used.")
+    if out.get("changes"):
+        msg.append(f"Your changes to the analysis model, applied again ({len(out['changes'])}):")
+        msg += [f"  {c}" for c in out["changes"][:20]]
     if skipped:
         msg.append(f"Skipped in FreeCAD ({len(skipped)}): " + "; ".join(skipped[:10]))
     if ann["unmatched"]:
@@ -573,6 +616,7 @@ COMMANDS = {
     "Aedis_Privacy": Privacy(),
     "Aedis_SignOut": SignOut(),
     "Aedis_Mode": Mode(),
+    "Aedis_ForgetChanges": ForgetChanges(),
 }
 
 
@@ -582,5 +626,5 @@ def register_commands() -> list[str]:
     return list(COMMANDS)
 
 
-__all__ = ["COMMANDS", "LoadsDialog", "ask_consent", "register_commands"]
+__all__ = ["COMMANDS", "EDITS_KEY", "LoadsDialog", "ask_consent", "kept_edits", "register_commands"]
 _ = QtGui  # FreeCAD's Qt wrapper exposes QtGui too; kept for older FreeCAD versions

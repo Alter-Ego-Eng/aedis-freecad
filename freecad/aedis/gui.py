@@ -17,15 +17,15 @@ from typing import Any
 
 import FreeCAD as App
 import FreeCADGui as Gui
-from freecad.aedis import ICON, PREFS, local
+from freecad.aedis import ICON, PREFS, local, masonry
 from freecad.aedis.client import DEFAULT_URL, AedisCloud, CloudError
 from freecad.aedis.members import read_members
 from freecad.aedis.results import annotate, clear_results, draw_footings
 from freecad.aedis.workflow import LOAD_DEFAULTS, WIND_TERRAINS, run
 from PySide import QtCore, QtGui, QtWidgets
 
-CONSENT_VERSION = 4  # 2: steel profiles, walls and slabs; 3: openings and soil data;
-# 4: the changes to the analysis model kept in the document
+CONSENT_VERSION = 5  # 2: steel profiles, walls and slabs; 3: openings and soil data;
+# 4: the changes to the analysis model kept in the document; 5: masonry walls
 TERMS_URL = "https://mcp.aego.ai/terms"
 PRIVACY_URL = "https://mcp.aego.ai/privacy"
 DRAFT_NOTE = (
@@ -41,7 +41,11 @@ material name (e.g. C30/37, S355), its internal FreeCAD name and its IFC GlobalI
 <li>for each concrete wall and slab: the four corners of its middle surface, its
 thickness, two opposite corners of each opening, the concrete class, its internal FreeCAD
 name and its IFC GlobalId;</li>
-<li>the supports, loads, soil data and country you type in the Aedis dialog;</li>
+<li>for the masonry check, each masonry wall: its plan line, base and top elevations,
+thickness, the place of each door and window, its internal FreeCAD name, and the masonry
+values you give for its material (not the material name);</li>
+<li>the supports, loads, soil data, earthquake data and country you type in the Aedis
+dialogs;</li>
 <li>the changes to the analysis model kept in this document (loads, supports, hinges,
 sections… made on your Aedis workspace), to apply them again.</li>
 </ul>
@@ -439,6 +443,302 @@ class Verify(_Command):
         )
 
 
+class MasonryDialog(QtWidgets.QDialog):
+    """The engineer's values for a masonry building: the masonry of each FreeCAD
+    material, the floors, the loads and the earthquake (remembered between runs, except
+    the masonry values)."""
+
+    def __init__(self, materials: list[str], parent: Any = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Aedis: masonry building")
+        p = _prefs()
+        outer = QtWidgets.QVBoxLayout(self)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(body)
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
+        self.resize(640, 760)
+        intro = QtWidgets.QLabel(
+            "Aedis read the masonry walls. Give what the drawing does not say: the masonry "
+            "of each material, the floors, the loads and the earthquake. Nothing is "
+            "assumed for you. The check is a pushover of the walls (equivalent frame): "
+            "capacity curves, N2 verification and the safety index ζ_E."
+        )
+        intro.setWordWrap(True)
+        form.addRow(intro)
+        self.country = QtWidgets.QLineEdit(p.GetString("Country", ""))
+        self.country.setMaxLength(2)
+        self.country.setPlaceholderText("e.g. IT, FR, DE")
+        form.addRow("Country (ISO code; it picks the design code)", self.country)
+        self.mats: dict[str, dict[str, Any]] = {}
+        for name in materials:
+            box = QtWidgets.QGroupBox(f"Masonry of the material '{name}'")
+            mf = QtWidgets.QFormLayout(box)
+            how = QtWidgets.QComboBox()
+            how.addItem("Existing Italian masonry: Circolare 2019 Tab. C8.5.I", "circolare")
+            how.addItem("My values (from tests or the design)", "own")
+            mf.addRow("Values from", how)
+            ctype = QtWidgets.QComboBox()
+            for code, text in masonry.CIRCOLARE_TYPES:
+                ctype.addItem(text, code)
+            mf.addRow("Masonry type", ctype)
+            lc = QtWidgets.QComboBox()
+            lc.addItems(["LC1", "LC2"])
+            mf.addRow("Knowledge level", lc)
+            ctx = QtWidgets.QComboBox()
+            ctx.addItems(["existing", "new"])
+            mf.addRow("Masonry is", ctx)
+            vals: dict[str, QtWidgets.QDoubleSpinBox] = {}
+            for key, text, hi, dec in (
+                ("f_MPa", "Compressive strength f [MPa] (new: f_k; existing: f_m)", 30.0, 2),
+                ("E_MPa", "Young's modulus E [MPa]", 20000.0, 0),
+                ("G_MPa", "Shear modulus G [MPa]", 8000.0, 0),
+                ("fv0_MPa", "Shear strength f_v0 [MPa] (regular masonry; 0: not given)", 2.0, 3),
+                ("tau0_MPa", "Shear strength τ0 [MPa] (irregular masonry; 0: not given)", 2.0, 3),
+                ("unit_weight_kN_m3", "Unit weight [kN/m³]", 30.0, 1),
+                ("FC", "Confidence factor FC (existing; 1: none)", 2.0, 2),
+            ):
+                b = QtWidgets.QDoubleSpinBox()
+                b.setRange(0.0, hi)
+                b.setDecimals(dec)
+                if key == "FC":
+                    b.setRange(1.0, 2.0)
+                    b.setValue(1.0)
+                vals[key] = b
+                mf.addRow(text, b)
+            self.mats[name] = {"how": how, "type": ctype, "lc": lc, "context": ctx,
+                               "values": vals}  # fmt: skip
+            form.addRow(box)
+        floors = QtWidgets.QGroupBox("Floors and roof")
+        ff = QtWidgets.QFormLayout(floors)
+        self.floor_type = QtWidgets.QComboBox()
+        for code, text in masonry.FLOOR_TYPES:
+            self.floor_type.addItem(text, code)
+        self.floor_type.setCurrentIndex(
+            max(0, self.floor_type.findData(p.GetString("MasonryFloor", "rigid")))
+        )
+        ff.addRow("Floor type (all levels)", self.floor_type)
+        self.E1 = QtWidgets.QDoubleSpinBox()
+        self.E2 = QtWidgets.QDoubleSpinBox()
+        for b, text in ((self.E1, "E1 [MPa] (timber floors: your value)"),
+                        (self.E2, "E2 [MPa] (timber floors: your value)")):  # fmt: skip
+            b.setRange(0.0, 100000.0)
+            b.setDecimals(0)
+            ff.addRow(text, b)
+        self.loads: dict[str, QtWidgets.QDoubleSpinBox] = {}
+        for key, text in (
+            ("floor_g1_kN_m2", "Floor self-weight [kN/m²]"),
+            ("floor_g2_kN_m2", "Floor finishes and partitions [kN/m²]"),
+            ("floor_q_kN_m2", "Imposed load on the floors [kN/m²]"),
+            ("roof_g1_kN_m2", "Roof self-weight [kN/m²]"),
+            ("roof_g2_kN_m2", "Roof finishes [kN/m²]"),
+            ("roof_q_kN_m2", "Imposed load on the roof [kN/m²]"),
+        ):
+            b = QtWidgets.QDoubleSpinBox()
+            b.setRange(0.0, 50.0)
+            b.setDecimals(2)
+            b.setValue(p.GetFloat(f"Masonry_{key}", 0.0))
+            self.loads[key] = b
+            ff.addRow(text, b)
+        self.category = QtWidgets.QComboBox()
+        for code, text in LoadsDialog.CATEGORIES[:-1]:
+            self.category.addItem(text, code)
+        self.category.setCurrentIndex(
+            max(0, self.category.findData(p.GetString("UseCategory", "A")))
+        )
+        ff.addRow("Use of the floors", self.category)
+        form.addRow(floors)
+        # earthquake at the life-safety state: NTC 2018 in Italy, EN 1998-1 elsewhere
+        self.ntc = QtWidgets.QGroupBox("Earthquake, Italy (NTC 2018, SLV)")
+        nf = QtWidgets.QFormLayout(self.ntc)
+        self.ntc_values: dict[str, QtWidgets.QDoubleSpinBox] = {}
+        for key, text, lo, hi, dft in (("a_g", "a_g [g] (hazard of the site at SLV)", 0.01, 1.0, 0.15),
+                                       ("F_0", "F_0", 1.5, 4.0, 2.5),
+                                       ("T_C_star", "T_C* [s]", 0.1, 1.0, 0.3)):  # fmt: skip
+            b = QtWidgets.QDoubleSpinBox()
+            b.setRange(lo, hi)
+            b.setDecimals(3)
+            b.setValue(p.GetFloat(f"Ntc_{key}", dft))
+            self.ntc_values[key] = b
+            nf.addRow(text, b)
+        self.soil = QtWidgets.QComboBox()
+        self.soil.addItems(["A", "B", "C", "D", "E"])
+        self.soil.setCurrentText(p.GetString("NtcSoil", "B"))
+        nf.addRow("Soil category", self.soil)
+        self.topo = QtWidgets.QComboBox()
+        self.topo.addItems(["T1", "T2", "T3", "T4"])
+        self.topo.setCurrentText(p.GetString("NtcTopography", "T1"))
+        nf.addRow("Topography", self.topo)
+        form.addRow(self.ntc)
+        self.en = QtWidgets.QGroupBox("Earthquake (EN 1998-1)")
+        ef = QtWidgets.QFormLayout(self.en)
+        self.a_gR = QtWidgets.QDoubleSpinBox()
+        self.a_gR.setRange(0.01, 1.0)
+        self.a_gR.setDecimals(3)
+        self.a_gR.setValue(p.GetFloat("QuakeAgR", 0.1))
+        ef.addRow("Reference ground acceleration a_gR [g] (national map)", self.a_gR)
+        self.ground = QtWidgets.QComboBox()
+        self.ground.addItems(["A", "B", "C", "D", "E"])
+        self.ground.setCurrentText(p.GetString("QuakeGround", "B"))
+        ef.addRow("Ground type", self.ground)
+        self.importance = QtWidgets.QComboBox()
+        self.importance.addItems(["I", "II", "III", "IV"])
+        self.importance.setCurrentText(p.GetString("QuakeImportance", "II"))
+        ef.addRow("Importance class", self.importance)
+        self.gamma_M = QtWidgets.QDoubleSpinBox()
+        self.gamma_M.setRange(0.0, 5.0)
+        self.gamma_M.setDecimals(2)
+        ef.addRow("γ_M of EN 1998-1 9.6 (existing masonry; national annex; 0: not given)",
+                  self.gamma_M)  # fmt: skip
+        form.addRow(self.en)
+        self.main_only = QtWidgets.QCheckBox("Main cases only (8 curves instead of 24: faster)")
+        self.main_only.setChecked(p.GetBool("MasonryMainOnly", False))
+        form.addRow(self.main_only)
+        self.country.textChanged.connect(self._quake)
+        self._quake()
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        outer.addWidget(buttons)
+
+    def _quake(self) -> None:
+        it = self.country.text().strip().upper() == "IT"
+        self.ntc.setVisible(it)
+        self.en.setVisible(not it)
+
+    def _accept(self) -> None:
+        if len(self.country.text().strip()) != 2:
+            QtWidgets.QMessageBox.warning(
+                self, "Aedis", "Give the country as two letters, e.g. IT for Italy."
+            )
+            return
+        if self.floor_type.currentData() != "rigid" and not (self.E1.value() and self.E2.value()):
+            QtWidgets.QMessageBox.warning(
+                self, "Aedis", "Timber floors need your E1 and E2 values."
+            )
+            return
+        self.accept()
+
+    def values(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"country": self.country.text().strip().upper(),
+                               "floor_type": self.floor_type.currentData(),
+                               "use_category": self.category.currentData(),
+                               "main_only": self.main_only.isChecked()}  # fmt: skip
+        if out["floor_type"] != "rigid":
+            out["E1_MPa"], out["E2_MPa"] = float(self.E1.value()), float(self.E2.value())
+        for key, b in self.loads.items():
+            out[key] = float(b.value())
+        mats: dict[str, dict[str, Any]] = {}
+        for name, w in self.mats.items():
+            if w["how"].currentData() == "circolare":
+                mats[name] = {"circolare_type": w["type"].currentData(),
+                              "knowledge_level": w["lc"].currentText()}  # fmt: skip
+            else:
+                v = {k: float(b.value()) for k, b in w["values"].items() if b.value() > 0}
+                mats[name] = {"context": w["context"].currentText(), **v}
+        out["materials"] = mats
+        if out["country"] == "IT":
+            out["seismic"] = {**{k: float(b.value()) for k, b in self.ntc_values.items()},
+                              "soil": self.soil.currentText(),
+                              "topography": self.topo.currentText()}  # fmt: skip
+        else:
+            out["seismic"] = {"a_gR": float(self.a_gR.value()),
+                              "ground": self.ground.currentText(),
+                              "importance": self.importance.currentText()}  # fmt: skip
+            if self.gamma_M.value() >= 1.0:
+                out["gamma_M"] = float(self.gamma_M.value())
+        p = _prefs()
+        p.SetString("Country", out["country"])
+        p.SetString("MasonryFloor", out["floor_type"])
+        p.SetString("UseCategory", out["use_category"])
+        p.SetBool("MasonryMainOnly", out["main_only"])
+        for key, b in self.loads.items():
+            p.SetFloat(f"Masonry_{key}", float(b.value()))
+        for key, b in self.ntc_values.items():
+            p.SetFloat(f"Ntc_{key}", float(b.value()))
+        p.SetString("NtcSoil", self.soil.currentText())
+        p.SetString("NtcTopography", self.topo.currentText())
+        p.SetFloat("QuakeAgR", float(self.a_gR.value()))
+        p.SetString("QuakeGround", self.ground.currentText())
+        p.SetString("QuakeImportance", self.importance.currentText())
+        return out
+
+
+class VerifyMasonry(_Command):
+    menu = "Check the masonry building (DRAFT)"
+    tip = (
+        "Pushover of the masonry walls (equivalent frame) with the masonry values, floors, "
+        "loads and earthquake you give: capacity curves, N2 verification, safety index."
+    )
+
+    def Activated(self) -> None:
+        doc = App.ActiveDocument
+        mw = _main_window()
+        here = mode() == "local"
+        cloud = _backend(doc)
+        if not here and not cloud.signed_in:
+            QtWidgets.QMessageBox.information(
+                mw, "Aedis", "Please sign in first (Aedis > Sign in to Aedis)."
+            )
+            return
+        if not here and not _consented() and not ask_consent():
+            return
+        walls, skipped = masonry.read_masonry(doc)
+        if not walls:
+            QtWidgets.QMessageBox.warning(
+                mw, "Aedis",
+                "No masonry walls. Aedis reads BIM walls whose material name says masonry, "
+                "brick, block or stone (or muratura, maçonnerie, Mauerwerk…)."
+                + ("\n\nSkipped:\n" + "\n".join(skipped[:20]) if skipped else ""),
+            )  # fmt: skip
+            return
+        dlg = MasonryDialog(sorted({w["material"] for w in walls}), mw)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        values = dlg.values()
+        _, _, problems = masonry.masonry_edits(walls, values)
+        if problems:
+            QtWidgets.QMessageBox.warning(
+                mw, "Aedis", "The masonry model cannot be built:\n" + "\n".join(problems)
+            )
+            return
+        _background(
+            lambda progress: masonry.run(cloud, walls, values, progress),
+            lambda out: _show_masonry(doc, out, skipped),
+            "Checking on this computer…" if here else "Checking with Aedis…",
+            with_progress=True,
+        )
+
+
+def _show_masonry(doc: Any, out: dict[str, Any], skipped: list[str]) -> None:
+    res = out["verification"]
+    path = _report_file(doc).with_name(_report_file(doc).stem.replace("_report", "_masonry")
+                                       + ".md")  # fmt: skip
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(out["report"], encoding="utf-8")
+    meta = dict(doc.Meta)
+    meta["AedisReport"] = str(path)
+    doc.Meta = meta
+    summ = res.get("summary") or {}
+    msg = [f"Overall: {res.get('overall', '?')} (DRAFT)"]
+    if summ.get("zeta_E") is not None:
+        msg.append(f"Safety index ζ_E = {summ['zeta_E']:.3g}, governing case "
+                   f"{summ.get('governing', '?')}")  # fmt: skip
+    msg.append(f"Report: {path}")
+    if out.get("cached"):
+        msg.append("Same walls and values as before: the saved result was used.")
+    if skipped:
+        msg.append(f"Skipped in FreeCAD ({len(skipped)}): " + "; ".join(skipped[:10]))
+    msg += ["", "How the model was built:", *out.get("notes", [])[:30],
+            *out.get("changes", [])[:30], "", DRAFT_NOTE]  # fmt: skip
+    QtWidgets.QMessageBox.information(_main_window(), "Aedis", "\n".join(msg))
+    _report_window(out["report"], str(path))
+
+
 class ShowReport(_Command):
     menu = "Show the DRAFT report"
     tip = "Open the last Aedis report of this document."
@@ -663,6 +963,7 @@ def _report_window(text: str, path: str) -> None:
 
 COMMANDS = {
     "Aedis_Verify": Verify(),
+    "Aedis_VerifyMasonry": VerifyMasonry(),
     "Aedis_SignIn": SignIn(),
     "Aedis_ShowReport": ShowReport(),
     "Aedis_ClearResults": ClearResults(),
@@ -679,5 +980,13 @@ def register_commands() -> list[str]:
     return list(COMMANDS)
 
 
-__all__ = ["COMMANDS", "EDITS_KEY", "LoadsDialog", "ask_consent", "kept_edits", "register_commands"]
+__all__ = [
+    "COMMANDS",
+    "EDITS_KEY",
+    "LoadsDialog",
+    "MasonryDialog",
+    "ask_consent",
+    "kept_edits",
+    "register_commands",
+]
 _ = QtGui  # FreeCAD's Qt wrapper exposes QtGui too; kept for older FreeCAD versions

@@ -9,14 +9,16 @@ from freecad.aedis import ICON
 
 class AedisWorkbench(Gui.Workbench):
     MenuText = "Aedis"
-    ToolTip = "Structural checks of BIM frames on the Aedis server (DRAFT results)"
+    ToolTip = (
+        "Structural checks of BIM frames and masonry buildings on the Aedis server (DRAFT results)"
+    )
     Icon = ICON
 
     def Initialize(self) -> None:
         from freecad.aedis.gui import register_commands
 
         names = register_commands()
-        self.appendToolbar("Aedis", names[:4])
+        self.appendToolbar("Aedis", names[:5])
         self.appendMenu("Aedis", names)
 
     def GetClassName(self) -> str:

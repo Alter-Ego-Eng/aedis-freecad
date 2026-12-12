@@ -1,7 +1,7 @@
 # Aedis for FreeCAD
 
 Check the beams and columns of a FreeCAD BIM model against the Eurocodes and national
-design codes. The utilisation of every member is shown on the model, and a DRAFT report
+design codes, and masonry buildings by pushover. The utilisation of every member is shown on the model, and a DRAFT report
 gives each formula, the clause it comes from, the numbers put in and the result.
 
 Every result is a DRAFT. The responsible engineer reviews it and signs it; Aedis never
@@ -66,6 +66,22 @@ door object is removed by deleting that object; a new four-sided slab or wall th
 a rectangle is drawn from its outline. A slab or wall reshaped or turned is listed to
 change by hand.
 
+## Masonry buildings
+
+"Aedis > Check the masonry building" reads the BIM walls whose material name says
+masonry, brick, block or stone (also muratura, maçonnerie, Mauerwerk…). Walls stacked on
+the same line become one wall with a floor at the top of each piece (and a thickness per
+storey); doors and windows become openings. A dialog asks for what the drawing does not
+say, with no default value: the masonry of each material (for existing Italian masonry,
+the Circolare 2019 Table C8.5.I type and the knowledge level; otherwise your own
+strength, moduli, shear strength and unit weight), the floor type (rigid, or timber with
+your E1 and E2), the floor and roof loads and the earthquake (NTC 2018 in Italy, EN
+1998-1 elsewhere). Each level gets one floor over the plan rectangle of the walls that
+reach it, the top one being the roof. The server runs the pushover of the walls
+(equivalent frame, capacity curves, N2 verification, safety index ζ_E) and returns a
+DRAFT report. Ring beams, tie-rods and other changes can then be made on the model with
+an AI client.
+
 ## What is sent, and when
 
 Nothing is sent until you sign in, agree to the data notice and run a check. Then, for
@@ -73,7 +89,10 @@ each beam and column: its two end points, its width and depth (or, for steel, th
 profile name and the direction of its web), the concrete class or steel grade found in
 its material name (e.g. C30/37, S355), its internal FreeCAD name and its IFC GlobalId; for
 each concrete wall and slab: the four corners of its middle surface, its thickness, two
-opposite corners of each opening, the concrete class, its internal name and GlobalId; plus
+opposite corners of each opening, the concrete class, its internal name and GlobalId; for
+the masonry check, each masonry wall: its plan line, base and top, thickness, the place
+of each door and window, its internal name, and the masonry values you give (not the
+material name); plus
 the supports, loads, soil data and country you type, and the changes to the analysis model
 kept in the document (made earlier on your Aedis workspace). Object labels, the document name and other
 objects are not sent.

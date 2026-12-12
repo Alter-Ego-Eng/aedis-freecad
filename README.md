@@ -14,10 +14,11 @@ The calculations run on the Aedis server (https://mcp.aego.ai). The add-on:
 1. reads the BIM `Structure` objects with IFC type Beam, Column or Member: concrete
    members with a rectangular section, and steel members drawn from FreeCAD's profiles
    (IPE, HEA, HEB, HEM, RHS, SHS, CHS); and concrete walls and slabs of constant
-   thickness with a rectangular outline and rectangular openings (windows, doors,
+   thickness with a four-sided outline and rectangular openings (windows, doors,
    shafts). The concrete class or steel grade comes from the material name (e.g.
    "Concrete C30/37", "Steel S355"). A wall or slab with no concrete material is left
-   out: it may be a partition;
+   out: it may be a partition; a masonry wall (material named masonry, brick, stone…) is
+   listed as left out, since this check is for frames;
 2. asks you for the country, the supports, the floor loads and, if you want them, the
    wind, the earthquake and the soil for the footings;
 3. sends the member geometry and these inputs to the server, which builds the analysis
@@ -59,8 +60,11 @@ list says what to change by hand. Concrete slabs and walls are redrawn too: a ne
 thickness (BIM walls and plain BIM structure boxes, keeping the middle surface), openings
 added in the analysis model (cut with a hidden box, which a later change can take out
 again), a new slab or wall (a BIM structure box), and one removed in the analysis model
-(deleted). A slab or wall moved by the analysis model, or an opening made by a window or
-door object, is listed to change by hand.
+(deleted). A slab or wall moved in the analysis model (its four corners by the same
+amount) is moved with its openings, windows and doors; an opening made by a window or
+door object is removed by deleting that object; a new four-sided slab or wall that is not
+a rectangle is drawn from its outline. A slab or wall reshaped or turned is listed to
+change by hand.
 
 ## What is sent, and when
 

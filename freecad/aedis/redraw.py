@@ -33,6 +33,7 @@ The comparison (:func:`model_changes`) is plain Python; drawing needs FreeCAD.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 from collections import defaultdict
@@ -257,6 +258,30 @@ def _removed_by_edit(model: dict[str, Any]) -> set[str]:
     return out | {g.replace(".", "$") for g in out}
 
 
+def _moves(model: dict[str, Any]) -> list[tuple[Vec, Vec]]:
+    """(first, last) position of every node the edit log moved (``move_node`` keeps the
+    node by its position before the move, "at:x_y_z")."""
+    chains: list[list[Vec]] = []
+    for rec in model.get("edit_log") or []:
+        for op in rec.get("ops") or []:
+            ref = str(op.get("id", ""))
+            if op.get("op") != "move_node" or not ref.startswith("at:"):
+                continue
+            try:
+                old = _v([float(x) for x in ref[3:].split("_")])
+            except (ValueError, IndexError):
+                continue
+            new = (float(op.get("x_mm", 0.0)), float(op.get("y_mm", 0.0)),
+                   float(op.get("z_mm", 0.0)))  # fmt: skip
+            for ch in chains:
+                if _same(ch[-1], old, 0.5):
+                    ch.append(new)
+                    break
+            else:
+                chains.append([old, new])
+    return [(ch[0], ch[-1]) for ch in chains]
+
+
 def surface_changes(members: dict[str, Any], model: dict[str, Any],
                     tol_mm: float = TOL_MM) -> list[dict[str, Any]]:  # fmt: skip
     """Differences between the slabs and walls read in FreeCAD (``members["surfaces"]``)
@@ -267,6 +292,7 @@ def surface_changes(members: dict[str, Any], model: dict[str, Any],
     sent = {str(s.get("guid") or s.get("label")): s for s in members.get("surfaces") or []}
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
+    moves = _moves(model)
     for sf in model.get("surfaces") or []:
         corners = [nodes[n] for n in sf["nodes"]]
         holes = [(tuple(float(v) for v in o["corner_a"]), tuple(float(v) for v in o["corner_b"]))
@@ -278,34 +304,45 @@ def surface_changes(members: dict[str, Any], model: dict[str, Any],
             a, b = _norm(_sub(corners[1], corners[0])), _norm(_sub(corners[3], corners[0]))
             square = abs(_dot(_unit(_sub(corners[3], corners[0])), ex)) < 1e-3 and \
                 _norm(_sub(_sub(corners[2], corners[1]), _sub(corners[3], corners[0]))) <= tol_mm  # fmt: skip
-            if not square:
-                out.append({"action": "manual", "object": None, "element": sf["id"],
-                            "text": f"new {sf['role']} {sf['id']}: not a rectangle, draw it "
-                                    "by hand"})  # fmt: skip
-                continue
             tgt = {"kind": "surface", "role": sf["role"], "origin": list(o), "ex": list(ex),
                    "ey": list(ey), "n": list(n), "a": a, "b": b,
+                   "outline": None if square else [[_dot(_sub(p, o), ex), _dot(_sub(p, o), ey)]
+                                                   for p in corners],
                    "thickness": float(sf["thickness"]),
                    "material": _class(model, str(sf["material_id"])),
                    "cut": [list(_rect(o, ex, ey, p, q)) for p, q in holes], "uncut": []}  # fmt: skip
             out.append({"action": "add", "object": None, "element": sf["id"], "target": tgt,
-                        "text": f"new {sf['role']} {sf['id']}: {a:.0f} × {b:.0f} mm, "
-                                f"{float(sf['thickness']):.0f} mm thick"
+                        "text": f"new {sf['role']} {sf['id']}: "
+                                + (f"{a:.0f} × {b:.0f} mm, " if square else "four-sided, ")
+                                + f"{float(sf['thickness']):.0f} mm thick"
                                 + (f", {len(holes)} opening(s)" if holes else "")})  # fmt: skip
             continue
         seen.add(str(m.get("guid") or m.get("label")))
         name = str(m.get("label"))
         mc = [tuple(float(v) for v in p) for p in m["corners"]]
-        far = max(min(_norm(_sub(p, q)) for q in mc) for p in corners)  # type: ignore[arg-type]
+        deltas = []
+        for p in corners:
+            first = next((a for a, b in moves if _same(b, p, tol_mm)), p)
+            deltas.append(_sub(p, first))
+        delta = deltas[0]
+        if any(not _same(d_, delta, tol_mm) for d_ in deltas):
+            out.append({"action": "manual", "object": name, "element": sf["id"],
+                        "text": f"{name}: its corners were moved differently by the edits "
+                                "(reshaped): change it by hand"})  # fmt: skip
+            continue
+        far = max(min(_norm(_sub(_sub(p, delta), q)) for q in mc)  # type: ignore[arg-type]
+                  for p in corners)  # fmt: skip
         if far > SNAP_MM:
             out.append({"action": "manual", "object": name, "element": sf["id"],
                         "text": f"{name}: moved by the analysis model ({far:.0f} mm): change "
                                 "it by hand"})  # fmt: skip
             continue
         o, ex, ey, n = _frame(mc)  # type: ignore[arg-type]
+        moved = _norm(delta) > tol_mm
+        o_new = (o[0] + delta[0], o[1] + delta[1], o[2] + delta[2])
         old = [_rect(o, ex, ey, tuple(map(float, p)), tuple(map(float, q)))  # type: ignore[arg-type]
                for p, q in m.get("openings") or []]  # fmt: skip
-        new = [_rect(o, ex, ey, p, q) for p, q in holes]  # type: ignore[arg-type]
+        new = [_rect(o_new, ex, ey, p, q) for p, q in holes]  # type: ignore[arg-type]
 
         def same(r: tuple[float, ...], s_: tuple[float, ...]) -> bool:
             return max(abs(x - y) for x, y in zip(r, s_, strict=True)) <= tol_mm
@@ -314,6 +351,8 @@ def surface_changes(members: dict[str, Any], model: dict[str, Any],
         uncut = [r for r in old if not any(same(r, x) for x in new)]
         t0, t1 = float(m["thickness"]), float(sf["thickness"])
         what = []
+        if moved:
+            what.append(f"moved by ({delta[0]:.0f}, {delta[1]:.0f}, {delta[2]:.0f}) mm")
         if abs(t1 - t0) > 0.5:
             what.append(f"thickness {t0:.0f} → {t1:.0f} mm")
         if cut:
@@ -321,7 +360,8 @@ def surface_changes(members: dict[str, Any], model: dict[str, Any],
         if uncut:
             what.append(f"{len(uncut)} opening(s) removed")
         if what:
-            tgt = {"kind": "surface", "role": sf["role"], "origin": list(o),
+            tgt = {"kind": "surface", "role": sf["role"], "origin": list(o_new),
+                   "move": list(delta) if moved else None,
                    "ex": list(ex), "ey": list(ey), "n": list(n), "thickness": t1,
                    "old_thickness": t0, "cut": [list(r) for r in cut],
                    "uncut": [list(r) for r in uncut]}  # fmt: skip
@@ -458,15 +498,27 @@ def _draw(doc: Any, obj: Any, tgt: dict[str, Any], presets: dict[str, list[Any]]
 
 
 def _surface_kind(obj: Any) -> str | None:
-    """ "wall": a BIM wall; "box": a BIM structure box (no base, no additions); else None."""
+    """ "wall": a BIM wall; "box": a BIM structure box (no base, no additions);
+    "extruded": a BIM structure extruded from a sketch or face (thickness = Height);
+    else None."""
     t = getattr(getattr(obj, "Proxy", None), "Type", None)
     if getattr(obj, "Additions", None):
         return None
     if t == "Wall":
         return "wall"
-    if t == "Structure" and getattr(obj, "Base", None) is None:
-        return "box"
+    if t == "Structure":
+        base = getattr(obj, "Base", None)
+        if base is None:
+            return "box"
+        if getattr(getattr(base, "Proxy", None), "Type", None) != "Profile":
+            return "extruded"
     return None
+
+
+def _hosted(obj: Any) -> list[Any]:
+    """BIM windows and doors hosted by ``obj``."""
+    return [o for o in obj.InList if getattr(getattr(o, "Proxy", None), "Type", None)
+            == "Window" and obj in (getattr(o, "Hosts", None) or [])]  # fmt: skip
 
 
 def _v(p: Any) -> Vec:
@@ -498,9 +550,36 @@ def _cut_box(obj: Any, tgt: dict[str, Any], r: list[float]) -> Any:
     return None
 
 
+def _opening(obj: Any, tgt: dict[str, Any], r: list[float]) -> Any:
+    """What makes the opening ``r`` of ``obj``: an Aedis cut box, or a BIM window or door
+    hosted by it whose box contains the opening's centre; None if neither."""
+    import FreeCAD as App
+
+    box = _cut_box(obj, tgt, r)
+    if box is not None:
+        return box
+    c = App.Vector(*_at(tgt, (r[0] + r[1]) / 2, (r[2] + r[3]) / 2))
+    for w in _hosted(obj):
+        shapes = []
+        # the volume the window or door cuts from its host (older FreeCAD: its own shape)
+        with contextlib.suppress(Exception):
+            shapes.append(w.Proxy.getSubVolume(w))
+        shapes.append(w.Shape)
+        for sh in shapes:
+            if sh is None or sh.isNull() or not sh.BoundBox.isValid():
+                continue
+            bb = sh.BoundBox
+            bb.enlarge(float(tgt["thickness"]) + 50.0)
+            if bb.isInside(c):
+                return w
+    return None
+
+
 def _surface_problems(doc: Any, c: dict[str, Any]) -> list[str]:
     tgt = c["target"]
     if c["action"] == "add":
+        if tgt.get("outline"):
+            return []
         if tgt["a"] <= tgt["thickness"] or tgt["b"] <= tgt["thickness"]:
             return [f"{c['element']}: smaller than its thickness, not drawn"]
         return []
@@ -510,18 +589,27 @@ def _surface_problems(doc: Any, c: dict[str, Any]) -> list[str]:
     if obj is None:
         return [f"{c['object']}: not in the document any more"]
     out = []
-    if _surface_kind(obj) is None:
-        out.append(f"{c['object']}: not a BIM wall or a plain BIM structure box: change it "
-                   "by hand")  # fmt: skip
-    elif abs(tgt["thickness"] - tgt["old_thickness"]) > 0.5 and _surface_kind(obj) == "box":
+    kind = _surface_kind(obj)
+    thick = abs(tgt["thickness"] - tgt["old_thickness"]) > 0.5
+    if kind is None:
+        out.append(f"{c['object']}: not a BIM wall or a BIM structure: change it by hand")
+    elif thick and kind == "box":
         dims = [float(obj.Length), float(obj.Width), float(obj.Height)]
         if min(abs(d - tgt["old_thickness"]) for d in dims) > 0.5:
             out.append(f"{c['object']}: its thickness is not one of its box sizes: change it "
                        "by hand")  # fmt: skip
+    elif thick and kind == "extruded" and abs(float(obj.Height) - tgt["old_thickness"]) > 0.5:
+        out.append(f"{c['object']}: not extruded by its thickness: change it by hand")
+    if tgt.get("move") and kind is not None and getattr(obj, "Base", None) is not None:
+        out.append(f"{c['object']}: drawn on a base object: move it by hand")
+    if tgt.get("move"):
+        tgt0 = {**tgt, "origin": list(_sub(_v(tgt["origin"]), _v(tgt["move"])))}
+    else:
+        tgt0 = tgt
     for r in tgt["uncut"]:
-        if _cut_box(obj, tgt, r) is None:
-            out.append(f"{c['object']}: an opening removed in the analysis model is not a "
-                       "cut box (a window or door object?): remove it by hand")  # fmt: skip
+        if _opening(obj, tgt0, r) is None:
+            out.append(f"{c['object']}: an opening removed in the analysis model is neither "
+                       "an Aedis cut nor a BIM window or door: remove it by hand")  # fmt: skip
     return out
 
 
@@ -563,7 +651,24 @@ def _draw_surface(doc: Any, c: dict[str, Any]) -> Any:
 
     tgt = c["target"]
     t = float(tgt["thickness"])
-    if c["action"] == "add":
+    if c["action"] == "add" and tgt.get("outline"):
+        import FreeCAD as App
+        import Part
+
+        pts = [App.Vector(*_at(tgt, u, v, -t / 2)) for u, v in tgt["outline"]]
+        base = doc.addObject("Part::Feature", "AedisOutline")
+        base.Shape = Part.Face(Part.makePolygon([*pts, pts[0]]))
+        base.Visibility = False
+        obj = Arch.makeStructure(base, height=t)
+        obj.Normal = App.Vector(*_v(tgt["n"]))
+        obj.IfcType = "Slab" if tgt["role"] == "slab" else "Wall"
+        cu = sum(u for u, _ in tgt["outline"]) / 4
+        cv = sum(v for _, v in tgt["outline"]) / 4
+        _recentre(doc, obj, _at(tgt, cu, cv), [_v(tgt["n"])])
+        obj.Label = f"Aedis {c['element']}"
+        obj.Material = _material(doc, tgt["material"], "rc")
+        parent = None
+    elif c["action"] == "add":
         obj = Arch.makeStructure(length=tgt["a"], width=tgt["b"], height=t)
         obj.IfcType = "Slab" if tgt["role"] == "slab" else "Wall"
         # box sizes along the placement's X, Y, Z; its offsets depend on the type
@@ -577,11 +682,29 @@ def _draw_surface(doc: Any, c: dict[str, Any]) -> Any:
     else:
         obj = doc.getObject(c["object"])
         parent = obj.getParentGeoFeatureGroup()
+        if tgt.get("move"):  # the object, its cuts and its windows and doors
+            import FreeCAD as App
+
+            d = App.Vector(*_v(tgt["move"]))
+            for o in [obj, *(getattr(obj, "Subtractions", None) or []), *_hosted(obj)]:
+                par = o.getParentGeoFeatureGroup()
+                if par is not None:
+                    from freecad.aedis.members import _global_placement
+
+                    dl = _global_placement(par).Rotation.inverted().multVec(d)
+                else:
+                    dl = d
+                pl = o.Placement
+                pl.Base = pl.Base + dl
+                o.Placement = pl
+            doc.recompute()
         t0 = float(tgt["old_thickness"])
         if abs(t - t0) > 0.5:
             mid = obj.Shape.BoundBox.Center
             if _surface_kind(obj) == "wall":
                 obj.Width = t
+            elif _surface_kind(obj) == "extruded":
+                obj.Height = t
             else:
                 dims = {"Length": float(obj.Length), "Width": float(obj.Width),
                         "Height": float(obj.Height)}  # fmt: skip
@@ -589,10 +712,14 @@ def _draw_surface(doc: Any, c: dict[str, Any]) -> Any:
             _recentre(doc, obj, (mid.x, mid.y, mid.z), [_v(tgt["n"])])  # same mid-surface
         subs = list(getattr(obj, "Subtractions", None) or [])
         for r in tgt["uncut"]:
-            b = _cut_box(obj, tgt, r)
-            subs = [x for x in subs if x is not b]
-            obj.Subtractions = subs
+            b = _opening(obj, tgt, r)
+            if b in subs:
+                subs = [x for x in subs if x is not b]
+                obj.Subtractions = subs
+            base = getattr(b, "Base", None)
             doc.removeObject(b.Name)
+            if base is not None and not base.InList:  # the window's sketch
+                doc.removeObject(base.Name)
     subs = list(getattr(obj, "Subtractions", None) or [])
     for r in tgt["cut"]:
         subs.append(_new_cut(doc, tgt, r, t, parent))

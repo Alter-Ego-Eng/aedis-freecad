@@ -25,8 +25,9 @@ listed as skipped, with the reason.
 A wall or slab (a BIM ``Wall``, or a ``Structure`` with IFC type Slab or Wall) is read if
 its material is concrete (a class such as ``C30/37`` or the word "concrete" in its name:
 a wall with no material may be a partition) and its solid has a constant thickness: two
-large parallel faces, volume = area × thickness within 1 %, a rectangular outline and
-rectangular openings (windows, doors, shafts), which are sent as two opposite corners.
+large parallel faces, volume = area × thickness within 1 %, a four-sided outline (a
+rectangle, or any plane quadrilateral with straight sides) and rectangular openings
+(windows, doors, shafts), which are sent as two opposite corners.
 """
 
 from __future__ import annotations
@@ -179,7 +180,12 @@ def mid_surface(obj: Any, tol_mm: float = 1.0) -> tuple[list[list[float]], float
 
     rect = [at(min(us), min(vs)), at(max(us), min(vs)), at(max(us), max(vs)), at(min(us), max(vs))]
     holes: list[Any] = []
-    if abs((max(us) - min(us)) * (max(vs) - min(vs)) - big.Area) > 1e-3 * big.Area:
+    quad = _quad(big, n, t, tol_mm)
+    if isinstance(quad, str):
+        return quad
+    if quad is not None:  # a four-sided outline that is not a rectangle
+        rect, holes = quad
+    elif abs((max(us) - min(us)) * (max(vs) - min(vs)) - big.Area) > 1e-3 * big.Area:
         frame = Part.Face(
             Part.makePolygon([*(p + n * (t / 2) for p in rect), rect[0] + n * (t / 2)])
         )
@@ -197,8 +203,53 @@ def mid_surface(obj: Any, tol_mm: float = 1.0) -> tuple[list[list[float]], float
             [[[a.x, a.y, a.z], [b.x, b.y, b.z]] for a, b in holes])  # fmt: skip
 
 
+def _quad(big: Any, n: Any, t: float, tol_mm: float) -> Any:
+    """For an outline of four straight sides that is not a rectangle: (corners of the
+    middle surface in the order around it, openings from the inner wires: rectangles with
+    sides along the first side and across it); None for a rectangle or another outline;
+    a reason when an opening is not such a rectangle."""
+    import Part
+
+    w = big.OuterWire
+    if len(w.Edges) != 4 or any(type(e.Curve).__name__ not in ("Line", "LineSegment")
+                                for e in w.Edges):  # fmt: skip
+        return None
+    pts = [v.Point for v in w.OrderedVertexes]
+    a, b, d = pts[1] - pts[0], pts[2] - pts[1], pts[3] - pts[0]
+    rect_like = abs(a.dot(d)) <= 1e-6 * a.Length * d.Length and abs((pts[2] - pts[3]).Length
+                                                                    - a.Length) <= tol_mm  # fmt: skip
+    if rect_like and abs(b.Length - d.Length) <= tol_mm:
+        return None
+    u = a.normalize()
+    v = n.cross(u)
+    o = pts[0]
+    mid = [p - n * (t / 2) for p in pts]
+    holes: list[Any] = []
+    for iw in big.Wires:
+        if iw.isSame(w):
+            continue
+        q = [x.Point for x in iw.Vertexes]
+        pu, pv = [(x - o).dot(u) for x in q], [(x - o).dot(v) for x in q]
+        if len(q) != 4 or abs((max(pu) - min(pu)) * (max(pv) - min(pv))
+                              - Part.Face(iw).Area) > 1e-3 * Part.Face(iw).Area + 1:  # fmt: skip
+            return ("it has an opening that is not a rectangle along its first side (not "
+                    "supported yet)")  # fmt: skip
+        holes.append((o + u * min(pu) + v * min(pv) - n * (t / 2),
+                      o + u * max(pu) + v * max(pv) - n * (t / 2)))  # fmt: skip
+    return mid, holes
+
+
+#: words that mark a masonry material (English, Italian, French, German, Spanish)
+MASONRY_RE = re.compile(r"masonry|brick|block|stone|muratura|mattoni|tufo|ma[cç]onnerie|"
+                        r"brique|mauerwerk|ziegel|mamposter|ladrillo", re.IGNORECASE)  # fmt: skip
+
+
 def read_surface(obj: Any, kind: str, tol_mm: float = 1.0) -> dict[str, Any] | str:
     """The surface item of a concrete wall or slab, or why it is skipped."""
+    if not is_concrete(obj) and any(MASONRY_RE.search(n) for n in _material_names(obj)):
+        return ("masonry wall: the frame check covers concrete walls and slabs only "
+                "(masonry buildings are checked with the Aedis masonry tools, which need "
+                "the engineer's masonry values)")  # fmt: skip
     if not is_concrete(obj):
         return ("no concrete material (to include it, give it a material whose name says "
                 "concrete and its class, e.g. C30/37)")  # fmt: skip

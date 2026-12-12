@@ -15,11 +15,18 @@ The changes made to the analysis model (with an AI client or kept in the documen
   FreeCAD steel profile, a profile FreeCAD has no preset for) cannot be drawn
   automatically and is listed.
 
+Concrete slabs and walls (:func:`surface_changes`): a new thickness is set (BIM walls,
+plain BIM structure boxes), openings added in the analysis model are cut with a box and
+openings cut that way can be removed, a slab or wall added in the analysis model is
+drawn as a BIM structure box, one removed with ``project_edit`` is deleted. A slab or wall
+the analysis model moved by more than the import's own snapping, or an opening made by a
+window or door object, is listed to be changed by hand.
+
 Nothing is changed until the user has seen the list and agreed; then everything is drawn
 in one step that Edit > Undo takes back. If one change cannot be drawn, none is (the
 FreeCAD model and the kept changes stay as they are). Once drawn, the geometry changes
 are in the FreeCAD model, so they are taken out of the changes kept in the document (the
-loads, supports, releases… stay). Slabs and walls are not redrawn.
+loads, supports, releases… stay).
 
 The comparison (:func:`model_changes`) is plain Python; drawing needs FreeCAD.
 """
@@ -36,7 +43,12 @@ TOL_MM = 1.0
 TOL_DEG = 0.5
 #: operations that change the geometry: dropped from the kept changes once drawn
 GEOMETRY_OPS = frozenset({"add_node", "move_node", "remove_nodes", "add_member",
-                          "remove_members", "set_section", "copy_section"})  # fmt: skip
+                          "remove_members", "set_section", "copy_section", "add_section",
+                          "add_surface", "set_surface", "remove_surfaces", "add_opening",
+                          "remove_openings"})  # fmt: skip
+#: the import moves slabs and walls onto the frame by up to this much [mm] (snapping of
+#: aedis.bim_parser.surfaces): larger moves are changes made in the analysis model
+SNAP_MM = 1000.0
 
 Vec = tuple[float, float, float]
 
@@ -131,6 +143,7 @@ def model_changes(members: dict[str, Any], model: dict[str, Any],
             by_src[str(e["source_id"])].append(e)
     out: list[dict[str, Any]] = []
     sent = {str(m.get("guid") or m.get("label")): m for m in members.get("members") or []}
+    surf_src = {str(s.get("guid") or s.get("label")) for s in members.get("surfaces") or []}
     cos_tol = math.cos(math.radians(TOL_DEG))
     for guid, m in sent.items():
         name = str(m.get("label"))
@@ -184,6 +197,8 @@ def model_changes(members: dict[str, Any], model: dict[str, Any],
     for e in els:
         if e.get("source_id") and str(e["source_id"]) in sent:
             continue
+        if e.get("source_id") and str(e["source_id"]) in surf_src:
+            continue  # a member a slab or wall gave (not drawn as a member)
         tgt = _target(model, e, nodes, secs)
         if isinstance(tgt, str):
             out.append({"action": "manual", "object": None, "element": e["id"],
@@ -194,7 +209,7 @@ def model_changes(members: dict[str, Any], model: dict[str, Any],
                     "text": f"new {tgt['ifc_type'].lower()} {e['id']}: {tgt['section']} from "
                             f"({a[0]:.0f}, {a[1]:.0f}, {a[2]:.0f}) to "
                             f"({b[0]:.0f}, {b[1]:.0f}, {b[2]:.0f}) mm"})  # fmt: skip
-    return out
+    return out + surface_changes(members, model, tol_mm)
 
 
 def _sent_section(m: dict[str, Any]) -> str:
@@ -211,6 +226,114 @@ def _differs(m: dict[str, Any], tgt: dict[str, Any] | str) -> bool:
     if m.get("profile"):
         return True
     return abs(float(m.get("b", 0)) - tgt["b"]) > 0.5 or abs(float(m.get("h", 0)) - tgt["h"]) > 0.5
+
+
+# ---------------------------------------------------------------- slabs and walls
+def _frame(c: list[Vec]) -> tuple[Vec, Vec, Vec, Vec]:
+    """(origin, unit along edge 0→1, unit in plane, unit normal) of four corners."""
+    ex = _unit(_sub(c[1], c[0]))
+    n = _unit(_cross(ex, _sub(c[3], c[0])))
+    return c[0], ex, _cross(n, ex), n
+
+
+def _rect(o: Vec, ex: Vec, ey: Vec, a: Vec, b: Vec) -> tuple[float, float, float, float]:
+    (u0, u1) = sorted((_dot(_sub(a, o), ex), _dot(_sub(b, o), ex)))
+    (v0, v1) = sorted((_dot(_sub(a, o), ey), _dot(_sub(b, o), ey)))
+    return u0, u1, v0, v1
+
+
+def _class(model: dict[str, Any], mid: str) -> str:
+    m = next((x for x in model.get("materials") or [] if x.get("id") == mid), {})
+    return str(m.get("strength_class") or mid.replace("_", "/"))
+
+
+def _removed_by_edit(model: dict[str, Any]) -> set[str]:
+    """BIM objects of the slabs and walls removed with project_edit (edit log)."""
+    out: set[str] = set()
+    for rec in model.get("edit_log") or []:
+        for op in rec.get("ops") or []:
+            if op.get("op") == "remove_surfaces":
+                out |= {str(r)[4:] for r in op.get("ids") or [] if str(r).startswith("src:")}
+    return out | {g.replace(".", "$") for g in out}
+
+
+def surface_changes(members: dict[str, Any], model: dict[str, Any],
+                    tol_mm: float = TOL_MM) -> list[dict[str, Any]]:  # fmt: skip
+    """Differences between the slabs and walls read in FreeCAD (``members["surfaces"]``)
+    and the analysis model: {action: redraw | add | remove | manual, object, element,
+    text, target} with ``target["kind"] == "surface"``."""
+    nodes: dict[str, Vec] = {n["id"]: (float(n["x"]), float(n["y"]), float(n["z"]))
+                             for n in model.get("nodes") or []}  # fmt: skip
+    sent = {str(s.get("guid") or s.get("label")): s for s in members.get("surfaces") or []}
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for sf in model.get("surfaces") or []:
+        corners = [nodes[n] for n in sf["nodes"]]
+        holes = [(tuple(float(v) for v in o["corner_a"]), tuple(float(v) for v in o["corner_b"]))
+                 for o in sf.get("openings") or []]  # fmt: skip
+        src = str(sf.get("source_id") or "")
+        m = sent.get(src) or sent.get(src.replace(".", "$"))
+        if m is None:
+            o, ex, ey, n = _frame(corners)
+            a, b = _norm(_sub(corners[1], corners[0])), _norm(_sub(corners[3], corners[0]))
+            square = abs(_dot(_unit(_sub(corners[3], corners[0])), ex)) < 1e-3 and \
+                _norm(_sub(_sub(corners[2], corners[1]), _sub(corners[3], corners[0]))) <= tol_mm  # fmt: skip
+            if not square:
+                out.append({"action": "manual", "object": None, "element": sf["id"],
+                            "text": f"new {sf['role']} {sf['id']}: not a rectangle, draw it "
+                                    "by hand"})  # fmt: skip
+                continue
+            tgt = {"kind": "surface", "role": sf["role"], "origin": list(o), "ex": list(ex),
+                   "ey": list(ey), "n": list(n), "a": a, "b": b,
+                   "thickness": float(sf["thickness"]),
+                   "material": _class(model, str(sf["material_id"])),
+                   "cut": [list(_rect(o, ex, ey, p, q)) for p, q in holes], "uncut": []}  # fmt: skip
+            out.append({"action": "add", "object": None, "element": sf["id"], "target": tgt,
+                        "text": f"new {sf['role']} {sf['id']}: {a:.0f} × {b:.0f} mm, "
+                                f"{float(sf['thickness']):.0f} mm thick"
+                                + (f", {len(holes)} opening(s)" if holes else "")})  # fmt: skip
+            continue
+        seen.add(str(m.get("guid") or m.get("label")))
+        name = str(m.get("label"))
+        mc = [tuple(float(v) for v in p) for p in m["corners"]]
+        far = max(min(_norm(_sub(p, q)) for q in mc) for p in corners)  # type: ignore[arg-type]
+        if far > SNAP_MM:
+            out.append({"action": "manual", "object": name, "element": sf["id"],
+                        "text": f"{name}: moved by the analysis model ({far:.0f} mm): change "
+                                "it by hand"})  # fmt: skip
+            continue
+        o, ex, ey, n = _frame(mc)  # type: ignore[arg-type]
+        old = [_rect(o, ex, ey, tuple(map(float, p)), tuple(map(float, q)))  # type: ignore[arg-type]
+               for p, q in m.get("openings") or []]  # fmt: skip
+        new = [_rect(o, ex, ey, p, q) for p, q in holes]  # type: ignore[arg-type]
+
+        def same(r: tuple[float, ...], s_: tuple[float, ...]) -> bool:
+            return max(abs(x - y) for x, y in zip(r, s_, strict=True)) <= tol_mm
+
+        cut = [r for r in new if not any(same(r, x) for x in old)]
+        uncut = [r for r in old if not any(same(r, x) for x in new)]
+        t0, t1 = float(m["thickness"]), float(sf["thickness"])
+        what = []
+        if abs(t1 - t0) > 0.5:
+            what.append(f"thickness {t0:.0f} → {t1:.0f} mm")
+        if cut:
+            what.append(f"{len(cut)} opening(s) added")
+        if uncut:
+            what.append(f"{len(uncut)} opening(s) removed")
+        if what:
+            tgt = {"kind": "surface", "role": sf["role"], "origin": list(o),
+                   "ex": list(ex), "ey": list(ey), "n": list(n), "thickness": t1,
+                   "old_thickness": t0, "cut": [list(r) for r in cut],
+                   "uncut": [list(r) for r in uncut]}  # fmt: skip
+            out.append({"action": "redraw", "object": name, "element": sf["id"],
+                        "target": tgt, "text": f"{name}: {', '.join(what)}"})  # fmt: skip
+    gone = _removed_by_edit(model)
+    for guid, m in sent.items():
+        if guid not in seen and guid in gone:
+            name = str(m.get("label"))
+            out.append({"action": "remove", "object": name, "element": None,
+                        "text": f"{name}: removed from the analysis model, delete it"})  # fmt: skip
+    return out
 
 
 def remaining_edits(edits: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -248,6 +371,9 @@ def problems(doc: Any, changes: list[dict[str, Any]]) -> list[str]:
         if c["action"] not in ("redraw", "add"):
             continue
         tgt = c["target"]
+        if tgt["kind"] == "surface":
+            out += _surface_problems(doc, c)
+            continue
         if c["action"] == "redraw":
             obj = doc.getObject(c["object"])
             if obj is None:
@@ -331,6 +457,150 @@ def _draw(doc: Any, obj: Any, tgt: dict[str, Any], presets: dict[str, list[Any]]
     return obj
 
 
+def _surface_kind(obj: Any) -> str | None:
+    """ "wall": a BIM wall; "box": a BIM structure box (no base, no additions); else None."""
+    t = getattr(getattr(obj, "Proxy", None), "Type", None)
+    if getattr(obj, "Additions", None):
+        return None
+    if t == "Wall":
+        return "wall"
+    if t == "Structure" and getattr(obj, "Base", None) is None:
+        return "box"
+    return None
+
+
+def _v(p: Any) -> Vec:
+    return (float(p[0]), float(p[1]), float(p[2]))
+
+
+def _at(tgt: dict[str, Any], u: float, v: float, w: float = 0.0) -> Vec:
+    o, ex, ey, n = (_v(tgt[k]) for k in ("origin", "ex", "ey", "n"))
+    return (o[0] + ex[0] * u + ey[0] * v + n[0] * w, o[1] + ex[1] * u + ey[1] * v + n[1] * w,
+            o[2] + ex[2] * u + ey[2] * v + n[2] * w)  # fmt: skip
+
+
+def _cut_box(obj: Any, tgt: dict[str, Any], r: list[float]) -> Any:
+    """The box in ``obj.Subtractions`` that makes the opening ``r`` (u0, u1, v0, v1)."""
+    import FreeCAD as App
+
+    c = _at(tgt, (r[0] + r[1]) / 2, (r[2] + r[3]) / 2)
+    for b in getattr(obj, "Subtractions", None) or []:
+        if b.TypeId != "Part::Box":
+            continue
+        shape = b.Shape.copy()
+        parent = b.getParentGeoFeatureGroup()
+        if parent is not None:
+            from freecad.aedis.members import _global_placement
+
+            shape.Placement = _global_placement(parent).multiply(shape.Placement)
+        if shape.isInside(App.Vector(*c), 0.5, True):
+            return b
+    return None
+
+
+def _surface_problems(doc: Any, c: dict[str, Any]) -> list[str]:
+    tgt = c["target"]
+    if c["action"] == "add":
+        if tgt["a"] <= tgt["thickness"] or tgt["b"] <= tgt["thickness"]:
+            return [f"{c['element']}: smaller than its thickness, not drawn"]
+        return []
+    if c["action"] != "redraw":
+        return []
+    obj = doc.getObject(c["object"])
+    if obj is None:
+        return [f"{c['object']}: not in the document any more"]
+    out = []
+    if _surface_kind(obj) is None:
+        out.append(f"{c['object']}: not a BIM wall or a plain BIM structure box: change it "
+                   "by hand")  # fmt: skip
+    elif abs(tgt["thickness"] - tgt["old_thickness"]) > 0.5 and _surface_kind(obj) == "box":
+        dims = [float(obj.Length), float(obj.Width), float(obj.Height)]
+        if min(abs(d - tgt["old_thickness"]) for d in dims) > 0.5:
+            out.append(f"{c['object']}: its thickness is not one of its box sizes: change it "
+                       "by hand")  # fmt: skip
+    for r in tgt["uncut"]:
+        if _cut_box(obj, tgt, r) is None:
+            out.append(f"{c['object']}: an opening removed in the analysis model is not a "
+                       "cut box (a window or door object?): remove it by hand")  # fmt: skip
+    return out
+
+
+def _new_cut(doc: Any, tgt: dict[str, Any], r: list[float], t: float, parent: Any) -> Any:
+    b = doc.addObject("Part::Box", "AedisOpening")
+    b.Length, b.Width, b.Height = r[1] - r[0], r[3] - r[2], 3.0 * t + 100.0
+    start = _at(tgt, r[0], r[2], -(1.5 * t + 50.0))
+    b.Placement = _placement(start, (_v(tgt["ex"]), _v(tgt["ey"]), _v(tgt["n"])), parent)
+    b.Visibility = False
+    return b
+
+
+def _recentre(doc: Any, obj: Any, centre: Vec, along: list[Vec]) -> None:
+    """Move ``obj`` so that the centre of its shape is at ``centre`` along the ``along``
+    directions (global): FreeCAD's boxes start at 0 or are centred depending on their
+    type, and a wall grows from its base line by its alignment."""
+    import FreeCAD as App
+
+    doc.recompute()
+    now = obj.Shape.BoundBox.Center
+    d = _sub(centre, (now.x, now.y, now.z))
+    move = (0.0, 0.0, 0.0)
+    for a in along:
+        k = _dot(d, a)
+        move = (move[0] + a[0] * k, move[1] + a[1] * k, move[2] + a[2] * k)
+    vec = App.Vector(*move)
+    parent = obj.getParentGeoFeatureGroup()
+    if parent is not None:
+        from freecad.aedis.members import _global_placement
+
+        vec = _global_placement(parent).Rotation.inverted().multVec(vec)
+    pl = obj.Placement
+    pl.Base = pl.Base + vec
+    obj.Placement = pl
+
+
+def _draw_surface(doc: Any, c: dict[str, Any]) -> Any:
+    import Arch
+
+    tgt = c["target"]
+    t = float(tgt["thickness"])
+    if c["action"] == "add":
+        obj = Arch.makeStructure(length=tgt["a"], width=tgt["b"], height=t)
+        obj.IfcType = "Slab" if tgt["role"] == "slab" else "Wall"
+        # box sizes along the placement's X, Y, Z; its offsets depend on the type
+        obj.Placement = _placement(_at(tgt, 0.0, 0.0), (_v(tgt["ex"]), _v(tgt["ey"]),
+                                                        _v(tgt["n"])), None)  # fmt: skip
+        _recentre(doc, obj, _at(tgt, tgt["a"] / 2, tgt["b"] / 2),
+                  [_v(tgt["ex"]), _v(tgt["ey"]), _v(tgt["n"])])  # fmt: skip
+        obj.Label = f"Aedis {c['element']}"
+        obj.Material = _material(doc, tgt["material"], "rc")
+        parent = None
+    else:
+        obj = doc.getObject(c["object"])
+        parent = obj.getParentGeoFeatureGroup()
+        t0 = float(tgt["old_thickness"])
+        if abs(t - t0) > 0.5:
+            mid = obj.Shape.BoundBox.Center
+            if _surface_kind(obj) == "wall":
+                obj.Width = t
+            else:
+                dims = {"Length": float(obj.Length), "Width": float(obj.Width),
+                        "Height": float(obj.Height)}  # fmt: skip
+                setattr(obj, min(dims, key=lambda k: abs(dims[k] - t0)), t)
+            _recentre(doc, obj, (mid.x, mid.y, mid.z), [_v(tgt["n"])])  # same mid-surface
+        subs = list(getattr(obj, "Subtractions", None) or [])
+        for r in tgt["uncut"]:
+            b = _cut_box(obj, tgt, r)
+            subs = [x for x in subs if x is not b]
+            obj.Subtractions = subs
+            doc.removeObject(b.Name)
+    subs = list(getattr(obj, "Subtractions", None) or [])
+    for r in tgt["cut"]:
+        subs.append(_new_cut(doc, tgt, r, t, parent))
+    if tgt["cut"]:
+        obj.Subtractions = subs
+    return obj
+
+
 def apply_changes(doc: Any, changes: list[dict[str, Any]]) -> list[str]:
     """Draw ``changes`` in ``doc`` (all or nothing, one Undo step); returns what was done.
     Raises ValueError listing what cannot be drawn."""
@@ -339,10 +609,16 @@ def apply_changes(doc: Any, changes: list[dict[str, Any]]) -> list[str]:
         raise ValueError("Cannot be drawn automatically:\n" + "\n".join(bad))
     presets = _presets() if any(c.get("target", {}).get("kind") == "steel" for c in changes) else {}
     done: list[str] = []
-    doc.openTransaction("Aedis: redraw changed members")
+    doc.openTransaction("Aedis: redraw the changed members, slabs and walls")
     try:
         for c in changes:
-            if c["action"] == "redraw":
+            if c.get("target", {}).get("kind") == "surface":
+                obj = _draw_surface(doc, c)
+                done.append(
+                    f"{'Added ' + obj.Name + ': ' if c['action'] == 'add' else 'Redrawn '}"
+                    f"{c['text']}"
+                )
+            elif c["action"] == "redraw":
                 _draw(doc, doc.getObject(c["object"]), c["target"], presets)
                 done.append(f"Redrawn {c['text']}")
             elif c["action"] == "add":
@@ -351,7 +627,13 @@ def apply_changes(doc: Any, changes: list[dict[str, Any]]) -> list[str]:
                 obj.Material = _material(doc, c["target"]["material"], c["target"]["kind"])
                 done.append(f"Added {obj.Name}: {c['text']}")
             elif c["action"] == "remove":
+                obj = doc.getObject(c["object"])
+                cuts = [b for b in getattr(obj, "Subtractions", None) or []
+                        if b.Name.startswith("AedisOpening")]  # fmt: skip
                 doc.removeObject(c["object"])
+                for b in cuts:  # the boxes Aedis cut its openings with
+                    if not b.InList:
+                        doc.removeObject(b.Name)
                 done.append(f"Deleted {c['object']}")
         doc.recompute()
     except Exception:
@@ -369,4 +651,5 @@ __all__ = [
     "model_changes",
     "problems",
     "remaining_edits",
+    "surface_changes",
 ]

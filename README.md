@@ -55,7 +55,12 @@ that Edit > Undo takes back, and the geometry changes leave the kept list (the l
 supports stay). Plain BIM structure boxes and members drawn from FreeCAD's steel profiles
 are redrawn; if one change cannot be drawn (a member with additions or subtractions, a
 profile FreeCAD has no preset for, a member the analysis split), nothing is drawn and the
-list says what to change by hand. Slabs and walls are not redrawn.
+list says what to change by hand. Concrete slabs and walls are redrawn too: a new
+thickness (BIM walls and plain BIM structure boxes, keeping the middle surface), openings
+added in the analysis model (cut with a hidden box, which a later change can take out
+again), a new slab or wall (a BIM structure box), and one removed in the analysis model
+(deleted). A slab or wall moved by the analysis model, or an opening made by a window or
+door object, is listed to change by hand.
 
 ## What is sent, and when
 

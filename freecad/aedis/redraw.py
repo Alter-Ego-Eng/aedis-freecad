@@ -299,6 +299,16 @@ def surface_changes(members: dict[str, Any], model: dict[str, Any],
                  for o in sf.get("openings") or []]  # fmt: skip
         src = str(sf.get("source_id") or "")
         m = sent.get(src) or sent.get(src.replace(".", "$"))
+        curved = sf.get("centre_point") is not None or any(
+            p is not None for p in sf.get("edge_points") or ())  # fmt: skip
+        if curved:  # curved surfaces (Aedis register FEA3D-19) are not redrawn yet
+            if m is not None:
+                seen.add(str(m.get("guid") or m.get("label")))
+            out.append({"action": "manual", "object": None if m is None else str(m.get("label")),
+                        "element": sf["id"],
+                        "text": f"curved {sf['role']} {sf['id']}: not redrawn, change it by "
+                                "hand in FreeCAD if needed"})  # fmt: skip
+            continue
         if m is None:
             o, ex, ey, n = _frame(corners)
             a, b = _norm(_sub(corners[1], corners[0])), _norm(_sub(corners[3], corners[0]))

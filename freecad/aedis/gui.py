@@ -21,11 +21,12 @@ from freecad.aedis import ICON, PREFS, local, masonry
 from freecad.aedis.client import DEFAULT_URL, AedisCloud, CloudError
 from freecad.aedis.members import read_members
 from freecad.aedis.results import annotate, clear_results, draw_footings
-from freecad.aedis.workflow import LOAD_DEFAULTS, WIND_TERRAINS, run
+from freecad.aedis.workflow import LOAD_DEFAULTS, WIND_TERRAINS, run, run_ifc
 from PySide import QtCore, QtGui, QtWidgets
 
-CONSENT_VERSION = 5  # 2: steel profiles, walls and slabs; 3: openings and soil data;
-# 4: the changes to the analysis model kept in the document; 5: masonry walls
+CONSENT_VERSION = 6  # 2: steel profiles, walls and slabs; 3: openings and soil data;
+# 4: the changes to the analysis model kept in the document; 5: masonry walls; 6: the
+# cleaned IFC copy of "Check from IFC file"
 TERMS_URL = "https://mcp.aego.ai/terms"
 PRIVACY_URL = "https://mcp.aego.ai/privacy"
 DRAFT_NOTE = (
@@ -47,9 +48,14 @@ values you give for its material (not the material name);</li>
 <li>the supports, loads, soil data, earthquake data and country you type in the Aedis
 dialogs;</li>
 <li>the changes to the analysis model kept in this document (loads, supports, hinges,
-sections… made on your Aedis workspace), to apply them again.</li>
+sections… made on your Aedis workspace), to apply them again;</li>
+<li>for "Check from IFC file" only: a copy of the IFC file you pick, made on this
+computer without personal data (no address but the country code, no people or
+organisations, no site coordinates, no names or descriptions of objects, no free-text
+properties but exposure class, strength class and fire rating). You see what was removed
+and where the copy is, and confirm before it is sent.</li>
 </ul>
-<p>Not sent: object labels, the document name, other objects, your files.</p>
+<p>Not sent: object labels, the document name, other objects, your other files.</p>
 <p>The server builds the analysis model, runs the checks and keeps the files in your
 private Aedis workspace, in the EU (Google Cloud, Belgium). They are deleted 90 days after
 they were last changed. They are never used to train AI models. Signing in uses your
@@ -465,6 +471,90 @@ class Verify(_Command):
             "Checking on this computer…" if here else "Checking with Aedis…",
             with_progress=True,
         )
+
+
+def _ifc_file_of(doc: Any) -> str:
+    """The IFC file a NativeIFC document was opened from, or ""."""
+    for obj in getattr(doc, "Objects", ()) if doc else ():
+        p = getattr(obj, "IfcFilePath", "") or ""
+        if p and os.path.isfile(p):
+            return str(p)
+    return ""
+
+
+class VerifyIfc(_Command):
+    menu = "Check from IFC file (DRAFT)"
+    tip = (
+        "Check the structure of an IFC file (the open NativeIFC model or a file you pick). "
+        "A copy without personal data is made on this computer and sent; you can look at "
+        "it first."
+    )
+
+    def Activated(self) -> None:
+        try:
+            import ifcopenshell  # noqa: F401  (FreeCAD's BIM workbench installs it)
+            from freecad.aedis.ifc_privacy import hints, sanitize
+        except ImportError:
+            QtWidgets.QMessageBox.warning(
+                _main_window(), "Aedis", "Reading IFC files needs IfcOpenShell: open the BIM "
+                "workbench once and let it install IfcOpenShell, then try again.")  # fmt: skip
+            return
+        doc = App.ActiveDocument
+        mw = _main_window()
+        here = mode() == "local"
+        cloud = _backend(doc)
+        if not here and not cloud.signed_in:
+            QtWidgets.QMessageBox.information(
+                mw, "Aedis", "Please sign in first (Aedis > Sign in to Aedis)."
+            )
+            return
+        src, _ = QtWidgets.QFileDialog.getOpenFileName(
+            mw, "IFC file to check", _ifc_file_of(doc), "IFC files (*.ifc)"
+        )
+        if not src:
+            return
+        send = src
+        if not here:  # only on the server: nothing leaves this computer in local mode
+            if not _consented() and not ask_consent():
+                return
+            send = str(Path(src).with_suffix("")) + ".aedis-clean.ifc"
+            try:
+                count = sanitize(src, send)
+            except Exception as exc:
+                QtWidgets.QMessageBox.warning(mw, "Aedis", f"Could not read the IFC file: {exc}")
+                return
+            size = os.path.getsize(send)
+            if size > IFC_MAX_BYTES:
+                QtWidgets.QMessageBox.warning(
+                    mw, "Aedis", f"The IFC file is {size / 1e6:.0f} MB; Aedis takes up to "
+                    f"{IFC_MAX_BYTES / 1e6:.0f} MB. Export only the structure (beams, columns, "
+                    "slabs, walls) and try again.")  # fmt: skip
+                return
+            removed = "\n".join(f"  {k}: {v}" for k, v in count.items() if v) or "  nothing"
+            ok = QtWidgets.QMessageBox.question(
+                mw, "Aedis: send this copy?",
+                "A copy of the IFC file without personal data was written to\n"
+                f"{send}\n\nRemoved:\n{removed}\n\nKept: the geometry, materials, "
+                "profiles, the country code, the site elevation, the structural properties "
+                "and the use category of the spaces.\n\nSend this copy to Aedis?",
+            )  # fmt: skip
+            if ok != QtWidgets.QMessageBox.Yes:
+                return
+        dlg = LoadsDialog(mw, hints=hints(send))
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        loads = dlg.loads()
+        text = Path(send).read_text(encoding="utf-8", errors="replace")
+        _background(
+            lambda progress: run_ifc(cloud, text, loads, progress),
+            lambda out: _show_results(doc, out, []),
+            "Checking on this computer…" if here else "Checking with Aedis…",
+            with_progress=True,
+        )
+
+
+#: workspace_write limit of the server (25 MB)
+IFC_MAX_BYTES = 25 * 1024 * 1024
 
 
 class MasonryDialog(QtWidgets.QDialog):
@@ -988,6 +1078,7 @@ def _report_window(text: str, path: str) -> None:
 COMMANDS = {
     "Aedis_Verify": Verify(),
     "Aedis_VerifyMasonry": VerifyMasonry(),
+    "Aedis_VerifyIfc": VerifyIfc(),
     "Aedis_SignIn": SignIn(),
     "Aedis_ShowReport": ShowReport(),
     "Aedis_ClearResults": ClearResults(),

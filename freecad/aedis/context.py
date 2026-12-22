@@ -94,6 +94,8 @@ PSET = "Pset_ConcreteElementGeneral"
 def space_category(*texts: Any) -> str | None:
     """EN 1991-1-1 category the texts of a space suggest, or None."""
     words = " ".join(str(t) for t in texts if t).lower()
+    if m := re.search(r"\baedis use category ([a-h])\b", words):  # a cleaned IFC copy
+        return m.group(1).upper()
     for cat in ORDER:
         for kw in USE_KEYWORDS[cat]:
             if re.search(r"(?<![a-zà-ÿ])" + re.escape(kw) + r"(?:s|es|e|en|i|n)?(?![a-zà-ÿ])",

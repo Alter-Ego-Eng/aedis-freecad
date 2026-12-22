@@ -18,7 +18,7 @@ class AedisWorkbench(Gui.Workbench):
         from freecad.aedis.gui import register_commands
 
         names = register_commands()
-        self.appendToolbar("Aedis", names[:5])
+        self.appendToolbar("Aedis", names[:6])
         self.appendMenu("Aedis", names)
 
     def GetClassName(self) -> str:

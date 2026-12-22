@@ -17,6 +17,10 @@ the GUI:
    members it moved, resized, added or removed can be redrawn in FreeCAD once the user
    agrees (:mod:`freecad.aedis.redraw`, register EDIT-02).
 
+"Check from IFC file" (:func:`run_ifc`) sends instead a copy of an IFC file without
+personal data (:mod:`freecad.aedis.ifc_privacy`), read by ``project_from_ifc``, then
+steps 4 and 5.
+
 The files are named after a digest of what was sent, so running the same check again
 gets the saved result from the server instead of a new calculation.
 """
@@ -122,6 +126,43 @@ def run(
         changes = list((ed.get("result") or {}).get("changes") or [])
     #: the edited analysis model, to redraw its geometry changes in FreeCAD (EDIT-02)
     model = cloud.read(f"{base}/model.json") if kept else None
+    out = _check(cloud, base, built, seismic, soil, progress)
+    return {**out, "edits": kept, "changes": changes, "model": model}
+
+
+#: load inputs of project_from_members that project_from_ifc does not take (the slab
+#: weight comes from the IFC geometry)
+IFC_SKIP = ("slab_g1_kN_m2",)
+
+
+def run_ifc(cloud: Any, ifc_text: str, loads: dict[str, Any],
+            progress: Callable[[str], None] = lambda _m: None) -> dict[str, Any]:  # fmt: skip
+    """Check from IFC file: upload the (cleaned) IFC text, ``project_from_ifc``, then the
+    check as :func:`run`. Same result keys (no kept model changes)."""
+    unknown = set(loads) - set(LOAD_DEFAULTS)
+    if unknown:
+        raise ValueError(f"unknown load inputs: {sorted(unknown)}")
+    args = {k: v for k, v in loads.items()
+            if v is not None and v != "" and k not in IFC_SKIP}  # fmt: skip
+    digest = hashlib.sha256(json.dumps({"ifc": ifc_text, "loads": args}, sort_keys=True)
+                            .encode()).hexdigest()[:16]  # fmt: skip
+    base = f"freecad/ifc-{digest}"
+    seismic = args.pop("seismic", None)
+    soil = args.pop("foundations", None)
+    progress("Sending the IFC copy…")
+    cloud.upload(ifc_text, f"{base}/model.ifc")
+    progress("Reading the IFC file and building the analysis model…")
+    built = cloud.call(
+        "project_from_ifc",
+        {"ifc_path": f"{base}/model.ifc", "project_path": f"{base}/model.json", **args},
+    )
+    out = _check(cloud, base, built, seismic, soil, progress)
+    return {**out, "edits": [], "changes": [], "model": None}
+
+
+def _check(cloud: Any, base: str, built: dict[str, Any], seismic: Any, soil: Any,
+           progress: Callable[[str], None]) -> dict[str, Any]:  # fmt: skip
+    """Steps 4 and 5 on the model of folder ``base``."""
     progress("Analysing and checking every member (this can take a few minutes)…")
     ver = cloud.call(
         "frame3d_verify",
@@ -151,7 +192,4 @@ def run(
         "report": report,
         "disclaimer": ver.get("disclaimer", ""),
         "cached": bool(ver.get("cached")),
-        "edits": kept,
-        "changes": changes,
-        "model": model,
     }

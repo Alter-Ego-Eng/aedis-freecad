@@ -22,6 +22,21 @@ drawn as a BIM structure box, one removed with ``project_edit`` is deleted. A sl
 the analysis model moved by more than the import's own snapping, or an opening made by a
 window or door object, is listed to be changed by hand.
 
+Curved slabs and walls (Aedis register FEA3D-21), the shapes the import reads: a
+vertical wall on a circular arc (arcs at the bottom and the top, vertical straight ends),
+a slab curved in plan (plane, sides straight or circular arcs) and a dome (the
+sphere through its corners, edge points and centre point, all within 5 mm of it, bounded
+by the planes of its four edge arcs). One added in the analysis model is drawn as a solid
+(a BIM wall or a BIM structure on it); one whose thickness or openings changed, or that
+the edits moved, has its solid rebuilt from its FreeCAD geometry (moved by the edits) with
+the new thickness about the same middle surface and the openings of the analysis model,
+when it is a BIM wall or structure on a plain solid with no windows, doors or cuts (a slab
+extruded from its outline face takes a new thickness as its height). Openings are cut in
+walls (rectangles in angle and height) and in level slabs that are annular sectors (polar
+rectangles about the centre of their arcs, as the import reads them); openings in other
+slabs curved in plan or in domes, and other curved shapes, are listed to be changed by
+hand.
+
 Nothing is changed until the user has seen the list and agreed; then everything is drawn
 in one step that Edit > Undo takes back. If one change cannot be drawn, none is (the
 FreeCAD model and the kept changes stay as they are). Once drawn, the geometry changes
@@ -50,6 +65,9 @@ GEOMETRY_OPS = frozenset({"add_node", "move_node", "remove_nodes", "add_member",
 #: the import moves slabs and walls onto the frame by up to this much [mm] (snapping of
 #: aedis.bim_parser.surfaces): larger moves are changes made in the analysis model
 SNAP_MM = 1000.0
+#: a dome is redrawn as a sphere when its points are this close to one [mm] (the 5 mm
+#: of aedis.bim_parser.surfaces)
+DOME_TOL_MM = 5.0
 
 Vec = tuple[float, float, float]
 
@@ -301,13 +319,12 @@ def surface_changes(members: dict[str, Any], model: dict[str, Any],
         m = sent.get(src) or sent.get(src.replace(".", "$"))
         curved = sf.get("centre_point") is not None or any(
             p is not None for p in sf.get("edge_points") or ())  # fmt: skip
-        if curved:  # curved surfaces (Aedis register FEA3D-19) are not redrawn yet
+        if curved:  # FEA3D-21
             if m is not None:
                 seen.add(str(m.get("guid") or m.get("label")))
-            out.append({"action": "manual", "object": None if m is None else str(m.get("label")),
-                        "element": sf["id"],
-                        "text": f"curved {sf['role']} {sf['id']}: not redrawn, change it by "
-                                "hand in FreeCAD if needed"})  # fmt: skip
+            c = _curved_change(sf, m, corners, holes, moves, model, tol_mm)
+            if c is not None:
+                out.append(c)
             continue
         if m is None:
             o, ex, ey, n = _frame(corners)
@@ -384,6 +401,164 @@ def surface_changes(members: dict[str, Any], model: dict[str, Any],
             out.append({"action": "remove", "object": name, "element": None,
                         "text": f"{name}: removed from the analysis model, delete it"})  # fmt: skip
     return out
+
+
+def _sphere(pts: list[Vec], tol: float) -> tuple[Vec, float] | None:
+    """(centre, radius) of the sphere through ``pts`` (least squares), or None when a
+    point is more than ``tol`` from it."""
+    import numpy as np
+
+    X = np.array(pts, dtype=float)
+    o = X.mean(axis=0)
+    Y = X - o
+    A = np.c_[2 * Y, np.ones(len(Y))]
+    sol, *_ = np.linalg.lstsq(A, (Y * Y).sum(axis=1), rcond=None)
+    r2 = float(sol[3] + sol[:3] @ sol[:3])
+    if not np.all(np.isfinite(sol)) or r2 <= 0:
+        return None
+    r = float(np.sqrt(r2))
+    if float(np.max(np.abs(np.linalg.norm(Y - sol[:3], axis=1) - r))) > tol:
+        return None
+    c = sol[:3] + o
+    return (float(c[0]), float(c[1]), float(c[2])), r
+
+
+def _polar(corners: list[Vec], eps: list[Any], tol: float) -> Vec | None:
+    """The centre of a level slab that is an annular sector (two opposite edges arcs
+    about one centre, the other two straight on lines through it): the openings of such a
+    slab are polar rectangles about that centre (``members._polar_holes``); else None."""
+    z = corners[0][2]
+    if any(abs(p[2] - z) > tol for p in [*corners, *(q for q in eps if q is not None)]):
+        return None
+    arcs = [i for i in range(4) if eps[i] is not None]
+    if len(arcs) != 2 or arcs[1] - arcs[0] != 2:
+        return None
+    c0, c1 = (_arc_frame(corners[i], eps[i], corners[(i + 1) % 4])[0] for i in arcs)
+    if not _same(c0, c1, tol):
+        return None
+    for j in (arcs[0] + 1, arcs[1] + 1):
+        a, b = corners[j % 4], corners[(j + 1) % 4]
+        d = _sub(b, a)
+        if abs(_cross(_sub(a, c0), d)[2]) > tol * _norm(d):
+            return None
+    return c0
+
+
+def curved_shape(corners: list[Vec], eps: list[Any], centre: Any = None,
+                 tol: float = TOL_MM) -> tuple[str, list[Vec], list[Any]] | None:  # fmt: skip
+    """("wall" | "slab" | "dome", corners, edge points) rolled so that a wall's arcs are
+    edges 0 (bottom) and 2 (top), for the curved shapes that can be drawn (module doc);
+    None for another shape."""
+    if centre is not None:  # a dome on four arcs (a sphere: _curved_target)
+        if any(p is None for p in eps):
+            return None
+        return "dome", corners, eps
+    pts = [*corners, *(p for p in eps if p is not None)]
+    o, _ex, _ey, n = _frame(corners)
+    if all(abs(_dot(_sub(_v(p), o), n)) <= tol for p in pts):
+        return "slab", corners, eps
+    for k in range(4):
+        c = corners[k:] + corners[:k]
+        e = eps[k:] + eps[:k]
+        if e[1] is not None or e[3] is not None or e[0] is None or e[2] is None:
+            continue
+        dz = c[3][2] - c[0][2]
+        up = (0.0, 0.0, dz)
+        same = [(c[3], c[0]), (c[2], c[1]), (e[2], e[0])]
+        if dz > tol and all(_same(_sub(_v(a), _v(b)), up, tol) for a, b in same):
+            return "wall", c, e
+    return None
+
+
+def _curved_target(shp: tuple[str, list[Vec], list[Any]], centre: Any,
+                   holes: list[tuple[Vec, Vec]], t: float, role: str,
+                   tol: float) -> dict[str, Any] | str:  # fmt: skip
+    """The drawing target of a curved shape, or why it cannot be drawn."""
+    tgt: dict[str, Any] = {"kind": "surface", "curved": shp[0],
+                           "corners": [list(p) for p in shp[1]],
+                           "edge_points": [None if p is None else list(p) for p in shp[2]],
+                           "thickness": t, "openings": [[list(a), list(b)] for a, b in holes],
+                           "role": role}  # fmt: skip
+    if shp[0] == "dome":
+        sph = _sphere([*shp[1], *shp[2], _v(centre)], DOME_TOL_MM)
+        if sph is None:
+            return "a doubly curved surface that is not a sphere"
+        if holes:
+            return "openings in a dome"
+        tgt["sphere"] = [list(sph[0]), sph[1]]
+        tgt["centre_point"] = list(_v(centre))
+    elif shp[0] == "slab" and holes and _polar(shp[1], shp[2], tol) is None:
+        return "openings in a curved slab that is not a level annular sector"
+    return tgt
+
+
+def _curved_change(sf: dict[str, Any], m: dict[str, Any] | None, corners: list[Vec],
+                   holes: list[tuple[Vec, Vec]], moves: list[tuple[Vec, Vec]],
+                   model: dict[str, Any], tol: float) -> dict[str, Any] | None:  # fmt: skip
+    """The change of a curved slab or wall (module doc), or None when nothing changed."""
+    eps = [None if p is None else _v(p) for p in sf.get("edge_points") or [None] * 4]
+    name = None if m is None else str(m.get("label"))
+    manual = {"action": "manual", "object": name, "element": sf["id"]}
+    t1 = float(sf["thickness"])
+    if m is None:
+        shp = curved_shape(corners, eps, sf.get("centre_point"), tol)
+        got = "a shape Aedis does not draw" if shp is None else _curved_target(
+            shp, sf.get("centre_point"), holes, t1, sf["role"], tol)  # fmt: skip
+        if isinstance(got, str):
+            return {**manual, "text": f"curved {sf['role']} {sf['id']}: {got}: draw it by hand "
+                                      "in FreeCAD"}  # fmt: skip
+        tgt = {**got, "material": _class(model, str(sf["material_id"]))}
+        return {"action": "add", "object": None, "element": sf["id"], "target": tgt,
+                "text": f"new curved {sf['role']} {sf['id']}: {t1:.0f} mm thick"
+                        + (f", {len(holes)} opening(s)" if holes else "")}  # fmt: skip
+    deltas = [_sub(p, next((a for a, b in moves if _same(b, p, tol)), p)) for p in corners]
+    delta = deltas[0]
+    if any(not _same(d_, delta, tol) for d_ in deltas):
+        return {**manual, "text": f"{name}: its corners were moved differently by the edits "
+                                  "(reshaped): change it by hand"}  # fmt: skip
+    mc = [_v(p) for p in m["corners"]]
+    me = [None if p is None else _v(p) for p in m.get("edge_points") or [None] * 4]
+
+    def mv(p: Vec) -> Vec:
+        return (p[0] + delta[0], p[1] + delta[1], p[2] + delta[2])
+
+    old = [(mv(_v(a)), mv(_v(b))) for a, b in m.get("openings") or []]
+
+    def same_hole(h: tuple[Vec, Vec], g: tuple[Vec, Vec]) -> bool:
+        return (_same(h[0], g[0], tol) and _same(h[1], g[1], tol)) or (
+            _same(h[0], g[1], tol) and _same(h[1], g[0], tol)
+        )
+
+    new = [h for h in holes if not any(same_hole(h, g) for g in old)]
+    gone = [g for g in old if not any(same_hole(h, g) for h in holes)]
+    t0 = float(m["thickness"])
+    what = []
+    if _norm(delta) > tol:
+        what.append(f"moved by ({delta[0]:.0f}, {delta[1]:.0f}, {delta[2]:.0f}) mm")
+    if abs(t1 - t0) > 0.5:
+        what.append(f"thickness {t0:.0f} → {t1:.0f} mm")
+    if new:
+        what.append(f"{len(new)} opening(s) added")
+    if gone:
+        what.append(f"{len(gone)} opening(s) removed")
+    if not what:
+        return None
+    mcp = m.get("centre_point")
+    centre = None if mcp is None else mv(_v(mcp))
+    shp = curved_shape([mv(p) for p in mc], [None if p is None else mv(p) for p in me], centre)
+    got = "a shape Aedis does not redraw" if shp is None else _curved_target(
+        shp, centre, holes, t1, sf["role"], tol)  # fmt: skip
+    if isinstance(got, str):
+        return {**manual, "text": f"{name}: curved, {', '.join(what)}: {got}: change it by "
+                                  "hand"}  # fmt: skip
+    tgt = {**got, "only_thickness": what == [f"thickness {t0:.0f} → {t1:.0f} mm"]}
+    return {
+        "action": "redraw",
+        "object": name,
+        "element": sf["id"],
+        "target": tgt,
+        "text": f"{name}: {', '.join(what)}",
+    }
 
 
 def remaining_edits(edits: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -587,6 +762,27 @@ def _opening(obj: Any, tgt: dict[str, Any], r: list[float]) -> Any:
 
 def _surface_problems(doc: Any, c: dict[str, Any]) -> list[str]:
     tgt = c["target"]
+    if tgt.get("curved"):
+        if c["action"] != "redraw":
+            return []
+        obj = doc.getObject(c["object"])
+        if obj is None:
+            return [f"{c['object']}: not in the document any more"]
+        base = getattr(obj, "Base", None)
+        if (
+            tgt["curved"] == "slab"
+            and _surface_kind(obj) == "extruded"
+            and tgt.get("only_thickness")
+        ):  # a face extruded by its thickness
+            return []
+        plain = (getattr(getattr(obj, "Proxy", None), "Type", None) in ("Wall", "Structure")
+                 and base is not None and base.TypeId == "Part::Feature"
+                 and bool(base.Shape.Solids) and not getattr(obj, "Subtractions", None)
+                 and not getattr(obj, "Additions", None) and not _hosted(obj)
+                 and obj.Placement.isIdentity())  # fmt: skip
+        return [] if plain else [f"{c['object']}: curved, not a BIM wall or structure on a "
+                                 "plain solid (or it has windows, doors or cuts): change it "
+                                 "by hand"]  # fmt: skip
     if c["action"] == "add":
         if tgt.get("outline"):
             return []
@@ -656,10 +852,156 @@ def _recentre(doc: Any, obj: Any, centre: Vec, along: list[Vec]) -> None:
     obj.Placement = pl
 
 
+def _arc_frame(a: Vec, m: Vec, b: Vec) -> tuple[Vec, float, float, float, float]:
+    """(centre, radius, start angle, sweep (signed), z) of the plan arc a → m → b (all at
+    one level)."""
+    ax, ay, bx, by, mx, my = a[0], a[1], b[0], b[1], m[0], m[1]
+    d = 2 * (ax * (my - by) + mx * (by - ay) + bx * (ay - my))
+    ux = ((ax**2 + ay**2) * (my - by) + (mx**2 + my**2) * (by - ay)
+          + (bx**2 + by**2) * (ay - my)) / d  # fmt: skip
+    uy = ((ax**2 + ay**2) * (bx - mx) + (mx**2 + my**2) * (ax - bx)
+          + (bx**2 + by**2) * (mx - ax)) / d  # fmt: skip
+    r = math.hypot(ax - ux, ay - uy)
+    f0, fm, f1 = (math.atan2(p[1] - uy, p[0] - ux) for p in (a, m, b))
+    sw = (f1 - f0) % (2 * math.pi)
+    if (fm - f0) % (2 * math.pi) > sw:
+        sw -= 2 * math.pi
+    return (ux, uy, a[2]), r, f0, sw, a[2]
+
+
+def _sector(c: Vec, r0: float, r1: float, f0: float, f1: float, z0: float, z1: float) -> Any:
+    """Solid annular sector r0 – r1, angles f0 → f1 (either way), z0 to z1."""
+    import FreeCAD as App
+    import Part
+
+    def p(r: float, f: float) -> Any:
+        return App.Vector(c[0] + r * math.cos(f), c[1] + r * math.sin(f), z0)
+
+    fm = (f0 + f1) / 2
+    w = Part.Wire([Part.Arc(p(r1, f0), p(r1, fm), p(r1, f1)).toShape(),
+                   Part.makeLine(p(r1, f1), p(r0, f1)),
+                   Part.Arc(p(r0, f1), p(r0, fm), p(r0, f0)).toShape(),
+                   Part.makeLine(p(r0, f0), p(r1, f0))])  # fmt: skip
+    return Part.Face(w).extrude(App.Vector(0, 0, z1 - z0))
+
+
+def _polar_cut(solid: Any, c: Vec, f0: float, sw: float, r0: float, r1: float,
+               a: Vec, b: Vec, za: float, zb: float) -> Any:  # fmt: skip
+    """``solid`` less the polar rectangle about ``c`` with opposite corners ``a`` and
+    ``b`` (their angles taken within the sweep f0 → f0 + sw), radii r0 – r1, z za – zb."""
+    s = 1 if sw > 0 else -1
+    lo, hi = sorted(((math.atan2(q[1] - c[1], q[0] - c[0]) - f0) * s) % (2 * math.pi)
+                    for q in (a, b))  # fmt: skip
+    return solid.cut(_sector(c, r0, r1, f0 + s * lo, f0 + s * hi, za, zb))
+
+
+def _dome_solid(tgt: dict[str, Any]) -> Any:
+    """The spherical shell of ``tgt["sphere"]`` (radius ± t/2) on the side of the plane
+    of each edge arc where the centre point is, the piece through the centre point."""
+    import FreeCAD as App
+    import Part
+
+    P = [_v(p) for p in tgt["corners"]]
+    E = [_v(p) for p in tgt["edge_points"]]
+    c, r = _v(tgt["sphere"][0]), float(tgt["sphere"][1])
+    t = float(tgt["thickness"])
+    inside = _v(tgt["centre_point"])
+    cv = App.Vector(*c)
+    solid = Part.makeSphere(r + t / 2, cv).cut(Part.makeSphere(r - t / 2, cv))
+    big = 4.0 * (r + t)
+    for i in range(4):
+        a, m, b = P[i], E[i], P[(i + 1) % 4]
+        nn = _unit(_cross(_sub(m, a), _sub(b, a)))
+        if _dot(_sub(inside, a), nn) < 0:
+            nn = _scale(nn, -1.0)
+        rot = App.Rotation(App.Vector(0, 0, 1), App.Vector(*nn))
+        box = Part.makeBox(big, big, big)  # the half-space on the inner side of the plane
+        box.Placement = App.Placement(
+            App.Vector(*a) - rot.multVec(App.Vector(big / 2, big / 2, 0)), rot
+        )
+        solid = solid.common(box)
+    # the prism of the four planes also cuts the far side of the sphere: keep the dome
+    cp = App.Vector(*inside)
+    return min(solid.Solids, key=lambda x: x.distToShape(Part.Vertex(cp))[0])
+
+
+def curved_solid(tgt: dict[str, Any]) -> Any:
+    """The solid of a curved wall, slab or dome target (module doc), openings cut."""
+    import FreeCAD as App
+    import Part
+
+    if tgt["curved"] == "dome":
+        return _dome_solid(tgt)
+    P = [_v(p) for p in tgt["corners"]]
+    E = [None if p is None else _v(p) for p in tgt["edge_points"]]
+    t = float(tgt["thickness"])
+    if tgt["curved"] == "wall":
+        c, r, f0, sw, z0 = _arc_frame(P[0], E[0], P[1])  # type: ignore[arg-type]
+        z1 = P[3][2]
+        solid = _sector(c, r - t / 2, r + t / 2, f0, f0 + sw, z0, z1)
+        for a, b in tgt.get("openings") or []:
+            za, zb = sorted((float(a[2]), float(b[2])))
+            solid = _polar_cut(solid, c, f0, sw, r - t, r + t, a, b, za, zb)
+        return solid
+    edges = []
+    for i in range(4):
+        a, b = App.Vector(*P[i]), App.Vector(*P[(i + 1) % 4])
+        edges.append(Part.makeLine(a, b) if E[i] is None
+                     else Part.Arc(a, App.Vector(*E[i]), b).toShape())  # type: ignore[misc]  # fmt: skip
+    face = Part.Face(Part.Wire(edges))
+    n = face.normalAt(0, 0)
+    n.normalize()
+    solid = face.extrude(n * t).translated(n * (-t / 2))
+    if tgt.get("openings"):  # polar rectangles about the centre of the arcs (level slab)
+        k = next(i for i in range(4) if E[i] is not None)
+        c, _r, f0, sw, z = _arc_frame(P[k], E[k], P[(k + 1) % 4])  # type: ignore[arg-type]
+        for a, b in tgt["openings"]:
+            ra, rb = sorted(math.hypot(q[0] - c[0], q[1] - c[1]) for q in (a, b))
+            solid = _polar_cut(solid, c, f0, sw, ra, rb, a, b, z - t, z + t)
+    return solid
+
+
+def _draw_curved(doc: Any, c: dict[str, Any]) -> Any:
+    import Arch
+
+    tgt = c["target"]
+    solid = curved_solid(tgt)
+    if c["action"] == "add":
+        base = doc.addObject("Part::Feature", "AedisCurved")
+        base.Shape = solid
+        base.Visibility = False
+        if tgt["curved"] == "wall":
+            obj = Arch.makeWall(base)
+        else:
+            obj = Arch.makeStructure(base)
+            obj.IfcType = "Slab"
+        obj.Label = f"Aedis {c['element']}"
+        obj.Material = _material(doc, tgt["material"], "rc")
+        return obj
+    obj = doc.getObject(c["object"])
+    if tgt["curved"] == "slab" and _surface_kind(obj) == "extruded" and tgt.get("only_thickness"):
+        mid = obj.Shape.BoundBox.Center
+        obj.Height = float(tgt["thickness"])
+        n = _frame([_v(p) for p in tgt["corners"]])[3]
+        _recentre(doc, obj, (mid.x, mid.y, mid.z), [n])
+        return obj
+    base = obj.Base
+    parent = base.getParentGeoFeatureGroup()
+    if parent is not None:
+        from freecad.aedis.members import _global_placement
+
+        solid = solid.transformGeometry(_global_placement(parent).inverse().toMatrix())
+    base.Placement = type(base.Placement)()
+    base.Shape = solid
+    return obj
+
+
 def _draw_surface(doc: Any, c: dict[str, Any]) -> Any:
     import Arch
 
     tgt = c["target"]
+    if tgt.get("curved"):
+        return _draw_curved(doc, c)
     t = float(tgt["thickness"])
     if c["action"] == "add" and tgt.get("outline"):
         import FreeCAD as App
@@ -783,6 +1125,8 @@ def apply_changes(doc: Any, changes: list[dict[str, Any]]) -> list[str]:
 __all__ = [
     "GEOMETRY_OPS",
     "apply_changes",
+    "curved_shape",
+    "curved_solid",
     "freecad_profile",
     "local_axes",
     "model_changes",

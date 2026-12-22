@@ -123,10 +123,14 @@ class LoadsDialog(QtWidgets.QDialog):
         ("H", "H: roofs"),
     ]
 
-    def __init__(self, parent: Any = None) -> None:
+    def __init__(self, parent: Any = None, hints: dict[str, Any] | None = None) -> None:
+        """``hints``: the member list read from the document; its site country and
+        elevation pre-fill the fields (the engineer confirms them) and the use categories
+        its spaces suggest are shown, not chosen."""
         super().__init__(parent)
         self.setWindowTitle("Aedis: supports and loads")
         p = _prefs()
+        site = (hints or {}).get("site") or {}
         form = QtWidgets.QFormLayout(self)
         intro = QtWidgets.QLabel(
             "The model has the beams and columns. Give what it does not have. Floor loads "
@@ -138,6 +142,9 @@ class LoadsDialog(QtWidgets.QDialog):
         self.country = QtWidgets.QLineEdit(p.GetString("Country", ""))
         self.country.setMaxLength(2)
         self.country.setPlaceholderText("e.g. IT, FR, DE")
+        if site.get("country"):
+            self.country.setText(site["country"])
+            self.country.setToolTip("Read from the BIM site of the model: check it.")
         form.addRow("Country (ISO code; it picks the design code)", self.country)
         self.supports = QtWidgets.QComboBox()
         self.supports.addItems(["fixed", "pinned"])
@@ -157,6 +164,9 @@ class LoadsDialog(QtWidgets.QDialog):
             box.setRange(0.0, hi)
             box.setDecimals(2)
             box.setValue(p.GetFloat(key, 0.0))
+            if key == "altitude_m" and site.get("elevation_m") is not None:
+                box.setValue(max(0.0, float(site["elevation_m"])))
+                box.setToolTip("Read from the elevation of the BIM site: check it.")
             self.values[key] = box
             form.addRow(text, box)
         self.category = QtWidgets.QComboBox()
@@ -166,6 +176,20 @@ class LoadsDialog(QtWidgets.QDialog):
             max(0, [c for c, _ in self.CATEGORIES].index(p.GetString("UseCategory", "A")))
         )
         form.addRow("Use of the floors", self.category)
+        sugg = (hints or {}).get("use_categories") or []
+        roofs = sum(1 for s_ in (hints or {}).get("surfaces") or [] if s_.get("roof"))
+        notes = []
+        if sugg:
+            names = dict(self.CATEGORIES)
+            notes.append("The spaces of the model suggest: "
+                         + ", ".join(names.get(c, c) for c in sugg) + " (your choice).")  # fmt: skip
+        if roofs:
+            notes.append(f"{roofs} roof slab{'s' if roofs > 1 else ''} in the model get the "
+                         "roof loads and snow.")  # fmt: skip
+        if notes:
+            hint = QtWidgets.QLabel(" ".join(notes))
+            hint.setWordWrap(True)
+            form.addRow(hint)
         self.span = QtWidgets.QComboBox()
         self.span.addItem("the shorter way (automatic)", "auto")
         self.span.addItem("along X", "x")
@@ -430,7 +454,7 @@ class Verify(_Command):
                 + ("\n\nSkipped:\n" + "\n".join(skipped[:20]) if skipped else ""),
             )
             return
-        dlg = LoadsDialog(mw)
+        dlg = LoadsDialog(mw, hints=members)
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return
         loads = dlg.loads()

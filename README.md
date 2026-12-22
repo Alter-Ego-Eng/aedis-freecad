@@ -18,7 +18,8 @@ The calculations run on the Aedis server (https://mcp.aego.ai). The add-on:
    shafts). The concrete class or steel grade comes from the material name (e.g.
    "Concrete C30/37", "Steel S355"). A wall or slab with no concrete material is left
    out: it may be a partition; a masonry wall (material named masonry, brick, stone…) is
-   listed as left out, since this check is for frames;
+   listed as left out, since this check is for frames. Curved shapes are read too (see
+   "Curved beams, walls, slabs and domes" below);
 2. asks you for the country, the supports, the floor loads and, if you want them, the
    wind, the earthquake and the soil for the footings;
 3. sends the member geometry and these inputs to the server, which builds the analysis
@@ -64,7 +65,41 @@ again), a new slab or wall (a BIM structure box), and one removed in the analysi
 amount) is moved with its openings, windows and doors; an opening made by a window or
 door object is removed by deleting that object; a new four-sided slab or wall that is not
 a rectangle is drawn from its outline. A slab or wall reshaped or turned is listed to
-change by hand.
+change by hand. Curved walls, slabs and domes: see below.
+
+## Curved beams, walls, slabs and domes
+
+The add-on reads these curved shapes; anything else curved is listed as left out, with
+the reason.
+
+- **Curved concrete beams**: ring beams and beams curved in plan, and arches, drawn as a
+  BIM structure whose solid is a rectangular section swept along a circular arc. Set the
+  two end points of its axis (the structure's Nodes) yourself. Curved steel members do
+  not come from FreeCAD (FreeCAD 1.0 builds them flat without its interface): send them
+  through an IFC file.
+- **Curved walls**: a vertical wall on a circular arc, with openings that are rectangles in
+  angle and height (windows, doors).
+- **Slabs curved in plan**: a level slab with four sides, each straight or a circular arc.
+  Openings are read only in an annular sector (two arcs about one centre and two radial
+  sides), and must be polar rectangles about the same centre.
+- **Domes**: a shell between two concentric spheres with plane sides, its outer face
+  bounded by four circular arcs, no openings. The server checks that the surface it builds
+  through the edges and the top stays within 5 mm of the dome.
+
+On the server, curved members and surfaces get curved elements, and prestressing tendons
+can run in the concrete ones. Some checks stay with the engineer and the report says so: punching shear on domes
+(the Eurocode rules are written for flat slabs), and shear, boundary elements and
+ductility of curved walls. For the bars of curved beams, the report checks the outward
+pull of the bars (EN 1992-1-1 §8.3 with the links as ties) and asks the engineer for a
+strut-and-tie design when it fails.
+
+Drawing the changes works for these shapes too: a curved wall, slab or dome added in the
+analysis model is drawn as a solid (a BIM wall, or a BIM structure); one whose thickness or
+openings changed, or that was moved as a whole, has its solid rebuilt about the same
+middle surface. This needs a BIM wall or structure on a plain solid, with no windows,
+doors or cuts; a slab extruded from its outline only takes a new thickness this way.
+Openings are drawn in curved walls and in annular-sector slabs, not in domes; anything
+else is listed to change by hand.
 
 ## Masonry buildings
 
@@ -89,7 +124,9 @@ each beam and column: its two end points, its width and depth (or, for steel, th
 profile name and the direction of its web), the concrete class or steel grade found in
 its material name (e.g. C30/37, S355), its internal FreeCAD name and its IFC GlobalId; for
 each concrete wall and slab: the four corners of its middle surface, its thickness, two
-opposite corners of each opening, the concrete class, its internal name and GlobalId; for
+opposite corners of each opening, the concrete class, its internal name and GlobalId (for a
+curved one also the middle point of each curved edge, and for a dome its top point and
+points on its middle surface); for
 the masonry check, each masonry wall: its plan line, base and top, thickness, the place
 of each door and window, its internal name, and the masonry values you give (not the
 material name); plus
@@ -111,6 +148,9 @@ library is not part of this add-on; the in-house offline package installs it int
 FreeCAD's user folder, `AedisLib`). Choose "Aedis > Where checks run > On this computer".
 Then nothing is sent and no sign-in is needed; the files go to a folder next to the
 FreeCAD document (`<name>_aedis/`).
+
+To build and install the offline package locally or link `AedisLib` for live development,
+see the [Local Installation & Development Guide](../../docs/LOCAL_INSTALL.md).
 
 ## Install
 

@@ -33,9 +33,10 @@ the new thickness about the same middle surface and the openings of the analysis
 when it is a BIM wall or structure on a plain solid with no windows, doors or cuts (a slab
 extruded from its outline face takes a new thickness as its height). Openings are cut in
 walls (rectangles in angle and height) and in level slabs that are annular sectors (polar
-rectangles about the centre of their arcs, as the import reads them); openings in other
-slabs curved in plan or in domes, and other curved shapes, are listed to be changed by
-hand.
+rectangles about the centre of their arcs, as the import reads them) and in domes (the
+vertical prism on the plan rectangle through the two corners, sides parallel to the
+dome's sides in plan: the spherical rectangle the import reads, 2026-12-25); openings in
+other slabs curved in plan, and other curved shapes, are listed to be changed by hand.
 
 Nothing is changed until the user has seen the list and agreed; then everything is drawn
 in one step that Edit > Undo takes back. If one change cannot be drawn, none is (the
@@ -483,8 +484,10 @@ def _curved_target(shp: tuple[str, list[Vec], list[Any]], centre: Any,
         sph = _sphere([*shp[1], *shp[2], _v(centre)], DOME_TOL_MM)
         if sph is None:
             return "a doubly curved surface that is not a sphere"
-        if holes:
-            return "openings in a dome"
+        for a, b in holes:
+            box = _plan_box(shp[1], a, b)
+            if box is None or box[1] - box[0] <= tol or box[3] - box[2] <= tol:
+                return "an opening of the dome with no area in plan"
         tgt["sphere"] = [list(sph[0]), sph[1]]
         tgt["centre_point"] = list(_v(centre))
     elif shp[0] == "slab" and holes and _polar(shp[1], shp[2], tol) is None:
@@ -524,7 +527,14 @@ def _curved_change(sf: dict[str, Any], m: dict[str, Any] | None, corners: list[V
 
     old = [(mv(_v(a)), mv(_v(b))) for a, b in m.get("openings") or []]
 
+    dome = m.get("centre_point") is not None and sf.get("centre_point") is not None
+    plan_c = [mv(p) for p in mc]
+
     def same_hole(h: tuple[Vec, Vec], g: tuple[Vec, Vec]) -> bool:
+        if dome:  # either diagonal of the same spherical rectangle (FEA3D-21)
+            bh, bg = _plan_box(plan_c, *h), _plan_box(plan_c, *g)
+            return bh is not None and bg is not None and max(
+                abs(x - y) for x, y in zip(bh, bg, strict=True)) <= tol  # fmt: skip
         return (_same(h[0], g[0], tol) and _same(h[1], g[1], tol)) or (
             _same(h[0], g[1], tol) and _same(h[1], g[0], tol)
         )
@@ -895,9 +905,32 @@ def _polar_cut(solid: Any, c: Vec, f0: float, sw: float, r0: float, r1: float,
     return solid.cut(_sector(c, r0, r1, f0 + s * lo, f0 + s * hi, za, zb))
 
 
+def _plan_box(corners: list[Vec], a: Vec, b: Vec) -> tuple[float, float, float, float] | None:
+    """(s0, s1, r0, r1) [mm]: the plan rectangle (parallelogram) with opposite corners
+    ``a`` and ``b`` and sides along the dome's first two sides in plan (corner 0 → 1 and
+    0 → 3), as distances along them from corner 0; None for a degenerate outline. An
+    opening of a dome is the part of it inside the vertical prism on it (FEA3D-21: the
+    rectangle of the surface's parameters through the two corners)."""
+    p0 = corners[0]
+    d0 = (corners[1][0] - p0[0], corners[1][1] - p0[1])
+    d1 = (corners[3][0] - p0[0], corners[3][1] - p0[1])
+    det = d0[0] * d1[1] - d0[1] * d1[0]
+    l0, l1 = math.hypot(*d0), math.hypot(*d1)
+    if abs(det) <= 1e-9 * l0 * l1:
+        return None
+
+    def sr(q: Vec) -> tuple[float, float]:
+        w = (q[0] - p0[0], q[1] - p0[1])
+        return ((w[0] * d1[1] - w[1] * d1[0]) / det * l0, (d0[0] * w[1] - d0[1] * w[0]) / det * l1)
+
+    (sa, ra), (sb, rb) = sr(a), sr(b)
+    return min(sa, sb), max(sa, sb), min(ra, rb), max(ra, rb)
+
+
 def _dome_solid(tgt: dict[str, Any]) -> Any:
     """The spherical shell of ``tgt["sphere"]`` (radius ± t/2) on the side of the plane
-    of each edge arc where the centre point is, the piece through the centre point."""
+    of each edge arc where the centre point is, the piece through the centre point, less
+    the vertical prism of each opening (:func:`_plan_box`)."""
     import FreeCAD as App
     import Part
 
@@ -922,7 +955,26 @@ def _dome_solid(tgt: dict[str, Any]) -> Any:
         solid = solid.common(box)
     # the prism of the four planes also cuts the far side of the sphere: keep the dome
     cp = App.Vector(*inside)
-    return min(solid.Solids, key=lambda x: x.distToShape(Part.Vertex(cp))[0])
+    solid = min(solid.Solids, key=lambda x: x.distToShape(Part.Vertex(cp))[0])
+    if tgt.get("openings"):
+        p0 = P[0]
+        u0, u1 = _unit((P[1][0] - p0[0], P[1][1] - p0[1], 0.0)), _unit(
+            (P[3][0] - p0[0], P[3][1] - p0[1], 0.0))  # fmt: skip
+        bb = solid.BoundBox
+        z0, h = bb.ZMin - t - 100.0, bb.ZLength + 2 * t + 200.0
+        for a, b in tgt["openings"]:
+            box = _plan_box(P, _v(a), _v(b))
+            assert box is not None  # checked by _curved_target
+            s0, s1, r0, r1 = box
+
+            def at(s_: float, r_: float) -> Any:
+                return App.Vector(p0[0] + u0[0] * s_ + u1[0] * r_,
+                                  p0[1] + u0[1] * s_ + u1[1] * r_, z0)  # fmt: skip
+
+            ring = [at(s0, r0), at(s1, r0), at(s1, r1), at(s0, r1)]
+            prism = Part.Face(Part.makePolygon([*ring, ring[0]])).extrude(App.Vector(0, 0, h))
+            solid = solid.cut(prism)
+    return solid
 
 
 def curved_solid(tgt: dict[str, Any]) -> Any:

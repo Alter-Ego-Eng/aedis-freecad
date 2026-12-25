@@ -47,8 +47,10 @@ height (two opposite corners on the middle surface); and a slab whose plane outl
 four sides, straight or circular arcs; openings only in an annular sector (two arcs about one
 centre, radial sides), as polar rectangles about the same centre; and a dome: the shell
 between two concentric spherical faces with plane sides, its outer face bounded by four
-circular arcs (no openings), sent with its centre point and points of its middle surface
-(the sphere of the mean radius) for the server to check its shape. The middle surface of a wall is
+circular arcs, sent with its centre point and points of its middle surface
+(the sphere of the mean radius) for the server to check its shape, and openings that
+are spherical rectangles (vertical sides parallel in plan to the dome's sides), sent as
+two opposite corners on the middle surface. The middle surface of a wall is
 the cylinder of the mean radius; each curved edge is sent with its middle point.
 """
 
@@ -349,10 +351,9 @@ def _dome(shape: Any, tol_mm: float) -> Any:
         return "the two spherical faces of a dome must be apart"
     if abs(shape.Volume - t * (outer.Area + inner.Area) / 2) > 0.01 * shape.Volume:
         return "the solid is not a shell of constant thickness between its spherical faces"
-    if len(outer.Wires) != 1:
-        return "openings in a dome are not supported yet"
-    got = _four_arcs(outer.OuterWire, tol_mm)
-    got_in = _four_arcs(inner.OuterWire, tol_mm)
+    loops_out, loops_in = _loops(outer), _loops(inner)
+    got = _four_arcs(loops_out[0], tol_mm)
+    got_in = _four_arcs(loops_in[0], tol_mm)
     if isinstance(got, str):
         return got
     if isinstance(got_in, str):
@@ -377,6 +378,9 @@ def _dome(shape: Any, tol_mm: float) -> Any:
     q = corners[0] + corners[1] + corners[2] + corners[3]
     q.multiply(0.25)
     centre = mid(x0 - q)
+    holes = _dome_holes(loops_out[1:], loops_in[1:], corners, tol_mm)
+    if isinstance(holes, str):
+        return holes
     u0, u1, v0, v1 = outer.ParameterRange
     samples = []
     for i in range(9):
@@ -384,7 +388,78 @@ def _dome(shape: Any, tol_mm: float) -> Any:
             p = outer.Surface.value(u0 + (u1 - u0) * i / 8, v0 + (v1 - v0) * j / 8)
             if outer.isInside(p, tol_mm, True):
                 samples.append(mid(p))
-    return corners, t, eps, [], centre, samples
+    return corners, t, eps, holes, centre, samples
+
+
+def _loops(face: Any) -> list[Any]:
+    """The boundary loops of a spherical face as wires, the outline first: the seam of
+    the sphere (an edge listed twice) and the degenerate edge at a pole left out, the
+    other edges chained by their ends (a seam crossing an opening joins the opening and
+    the outline into one FreeCAD wire)."""
+    import Part
+
+    edges = [e for w in face.Wires for e in w.OrderedEdges]
+    keep = [e for i, e in enumerate(edges) if e.Length > 1e-6
+            and not any(e.isSame(x) for j, x in enumerate(edges) if j != i)]  # fmt: skip
+    wires = [Part.Wire(g) for g in Part.sortEdges(keep)] if keep else []
+    return sorted(wires, key=lambda w: -w.BoundBox.DiagonalLength) or [face.OuterWire]
+
+
+def _dome_holes(out_w: list[Any], in_w: list[Any], corners: list[Any], tol_mm: float) -> Any:
+    """Openings of a dome (FEA3D-21): each a "spherical rectangle", the part of the shell
+    inside a vertical prism whose sides are parallel in plan to the dome's sides (an inner
+    wire of four circular arcs on each spherical face, the corners of the outer and inner
+    faces one above the other). Sent as two opposite corners on the middle surface (halfway
+    between the outer and inner corners): the one nearest the dome's first corner along
+    its first two sides and the one farthest; the server takes the rectangle of its
+    surface's parameters through them, which for a dome is that prism. ``out_w``,
+    ``in_w``: the inner loops (:func:`_loops`) of the outer and inner spherical faces. Or
+    a reason."""
+    import FreeCAD
+
+    why = ("an opening of a dome must be a spherical rectangle: vertical sides parallel "
+           "in plan to the dome's sides (other shapes are not supported yet)")  # fmt: skip
+
+    def plan(p: Any) -> Any:
+        return FreeCAD.Vector(p.x, p.y, 0.0)
+
+    d0, d1 = plan(corners[1] - corners[0]), plan(corners[3] - corners[0])
+    det = d0.x * d1.y - d0.y * d1.x
+    if abs(det) <= tol_mm * max(d0.Length, d1.Length):
+        return why
+
+    def sr(p: Any) -> tuple[float, float]:  # plan coordinates along d0, d1 (0 to 1)
+        w = plan(p - corners[0])
+        return ((w.x * d1.y - w.y * d1.x) / det, (d0.x * w.y - d0.y * w.x) / det)
+
+    if len(out_w) != len(in_w):
+        return why
+    in_corners = []
+    for w in in_w:
+        got = _four_arcs(w, tol_mm)
+        if isinstance(got, str):
+            return why
+        in_corners += got[0]
+    holes = []
+    for w in out_w:
+        got = _four_arcs(w, tol_mm)
+        if isinstance(got, str):
+            return why
+        mids = []
+        for p in got[0]:
+            q = min(in_corners, key=lambda x: (plan(x) - plan(p)).Length)
+            if (plan(q) - plan(p)).Length > tol_mm:  # not one above the other
+                return why
+            mids.append((p + q) * 0.5)
+        st = [sr(p) for p in mids]
+        for k in range(4):  # each side along d0 or d1 in plan
+            a, b = st[k], st[(k + 1) % 4]
+            if min(abs(a[0] - b[0]) * d0.Length, abs(a[1] - b[1]) * d1.Length) > tol_mm:
+                return why
+        lo = min(range(4), key=lambda k: st[k][0] + st[k][1])
+        hi = max(range(4), key=lambda k: st[k][0] + st[k][1])
+        holes.append((mids[lo], mids[hi]))
+    return holes
 
 
 def _curved_wall(shape: Any, tol_mm: float) -> Any:
